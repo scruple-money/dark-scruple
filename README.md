@@ -84,8 +84,9 @@ deposit that was not swept, using `scruple drivechain refund`.
 ### Withdrawals
 
 1. `create-withdrawal <SCRUPLE_ADDRESS> --amount-grains <N> --fee-grains <N>`
-2. Scruple pays withdrawals in bundles. `create-proposal-output` returns the
-   scruple address that proposes the next one. Anyone can do that, by paying
+2. Scruple pays withdrawals in bundles. This chain picks one bundle at a time,
+   and keeps it until scruple pays it. Later withdrawals wait for the next one.
+   `create-proposal-output` returns the scruple address that proposes it. Anyone can do that, by paying
    the proposal bond of 100000 grains to it. The bond is returned if the bundle
    is approved, and `--refund-key` was specified.
 3. Announce the output, as for deposits.

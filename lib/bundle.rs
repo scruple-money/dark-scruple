@@ -1,23 +1,19 @@
 //! Withdrawal bundles.
 //!
-//! Scruple pays withdrawals in bundles of up to [`MAX_BUNDLE`] receivers.
-//! Scruple miners vote on bundles, and only one bundle per slot can win a
-//! voting period. The bundle to propose next is the longest prefix of the
-//! pending withdrawals that fits into one, so it is fully determined by this
-//! chain. Anyone can propose it by paying scruple's proposal bond, which is
-//! returned alongside the bundle if the proposal has a refund key.
-//!
-//! Which bundle to vote for is a policy, not a consensus rule: a candidate is
-//! ours if its receivers are exactly the first pending withdrawals. New
-//! withdrawals only join the end of the queue, so a candidate that was
-//! proposed from the queue keeps matching for its whole voting window.
+//! Scruple pays withdrawals in bundles of up to [`MAX_BUNDLE`] receivers, and
+//! scruple miners vote on them. This chain has a single bundle at any time,
+//! which is part of its state. It is picked from the front of the queue of
+//! pending withdrawals, and remains the same until scruple pays it. New
+//! withdrawals wait for the next bundle. Anyone can propose the bundle by
+//! paying scruple's proposal bond, which is returned alongside the bundle if
+//! the proposal has a refund key.
 //!
 //! Scruple miners only sweep a proposal, which makes it a candidate, while
-//! they vote for that very bundle. So we have to vote for our bundles before
-//! they are candidates.
+//! they vote for that very bundle. So vote for ours whether it is a candidate
+//! or not. That is a vote against all others.
 
 use scruple::{
-    drivechain::{Bundle, MAX_BUNDLE, MAX_CANDIDATES},
+    drivechain::{Bundle, MAX_BUNDLE},
     types::Output,
 };
 use serde_json::{Value, json};
@@ -30,18 +26,14 @@ fn output(pending: &PendingWithdrawal) -> Output {
     Output::new(receiver.version, receiver.hash, payout.to_grains())
 }
 
-/// The receivers of the longest prefix of `pending`, up to `max_len`, that can
-/// share a bundle. The receivers of a bundle are distinct, so the prefix ends
+/// How many of the pending withdrawals the next bundle should pay: as many as
+/// possible, oldest first. The receivers of a bundle are distinct, so it ends
 /// before a withdrawal that is identical to an earlier one.
-fn prefix(pending: &[PendingWithdrawal], max_len: usize) -> Vec<Output> {
-    let mut outputs = Vec::new();
-    for output in pending.iter().take(max_len).map(output) {
-        if outputs.contains(&output) {
-            break;
-        }
-        outputs.push(output);
-    }
-    outputs
+pub fn pick(pending: &[PendingWithdrawal]) -> usize {
+    let outputs: Vec<_> = pending.iter().take(MAX_BUNDLE).map(output).collect();
+    (0..outputs.len())
+        .find(|idx| outputs[..*idx].contains(&outputs[*idx]))
+        .unwrap_or(outputs.len())
 }
 
 /// Outputs of a bundle, as reported by scruple
@@ -58,116 +50,43 @@ fn parse_receivers(bundle: &Value) -> Option<Vec<Output>> {
         .collect()
 }
 
-/// The withdrawals that are still to be bundled: `pending`, without those in
-/// bundles that scruple approved already, but has not paid yet.
-/// `info` is scruple's `drivechain_info`.
-pub fn unbundled(
-    pending: Vec<PendingWithdrawal>,
+/// The bundle that scruple should approve, if any. `withdrawals` is the
+/// current bundle of this chain, and `info` is scruple's `drivechain_info`.
+///
+/// `None` if scruple approved it already, but has not paid it yet. Approving
+/// it again would pay it twice.
+pub fn to_approve(
+    withdrawals: &[PendingWithdrawal],
     info: &Value,
     slot: u8,
-) -> Vec<PendingWithdrawal> {
-    let mut owed: Vec<Output> = info["owed"]
+) -> Option<Bundle> {
+    let bundle = Bundle::new(withdrawals.iter().map(output).collect())?;
+    let is_owed = info["owed"]
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|bundle| bundle["slot"].as_u64() == Some(slot.into()))
+        .filter(|owed| owed["slot"].as_u64() == Some(slot.into()))
         .filter_map(parse_receivers)
         .flatten()
-        .collect();
-    pending
-        .into_iter()
-        .filter(|pending| {
-            let output = output(pending);
-            match owed.iter().position(|owed| *owed == output) {
-                Some(idx) => {
-                    owed.swap_remove(idx);
-                    false
-                }
-                None => true,
-            }
-        })
-        .collect()
+        .any(|owed| bundle.receivers().contains(&owed));
+    (!is_owed).then_some(bundle)
 }
 
-/// The bundle to propose next. `None` if there is nothing to withdraw.
-pub fn next_bundle(unbundled: &[PendingWithdrawal]) -> Option<Bundle> {
-    Bundle::new(prefix(unbundled, MAX_BUNDLE))
-}
-
-/// Whether a candidate is a bundle that we would propose
-fn is_ours(receivers: &[Output], unbundled: &[PendingWithdrawal]) -> bool {
-    let mut ours = prefix(unbundled, receivers.len());
-    let mut theirs = receivers.to_vec();
-    ours.sort();
-    theirs.sort();
-    !receivers.is_empty() && ours == theirs
-}
-
-/// The bundle whose proposal should be swept by the scruple block at `height`.
-///
-/// Usually, a proposal is for the longest prefix of the queue. But if the
-/// queue grew since, then it is for a shorter one, and we do not know which.
-/// So take turns, starting with the longest.
-fn bundle_to_sweep(
-    height: u64,
-    unbundled: &[PendingWithdrawal],
-) -> Option<Bundle> {
-    let mut receivers = prefix(unbundled, MAX_BUNDLE);
-    let count = receivers.len() as u64;
-    let turn = height.checked_rem(count)?;
-    receivers.truncate((count - turn) as usize);
-    Bundle::new(receivers)
-}
-
-/// Our vote for a template of the scruple block at `height`: up on the first
-/// candidate that is ours. If there is none, up on a bundle of ours, so that
-/// its proposal is swept.
-///
-/// The latter abstains on the candidates of others, so if there are any, then
-/// mostly vote down instead. Abstain if there is nothing to vote on.
+/// Our vote for a scruple block: up on our bundle. If there is none, then down
+/// if there are any candidates, otherwise abstain.
 /// `info` is scruple's `drivechain_info`.
-pub fn vote(
-    info: &Value,
-    slot: u8,
-    height: u64,
-    unbundled: &[PendingWithdrawal],
-) -> Value {
-    /// With other candidates, one in this many blocks may sweep a proposal
-    const SWEEP_INTERVAL: u64 = 4;
-    let candidates = info["slots"][usize::from(slot)]["candidates"]
+pub fn vote(info: &Value, slot: u8, to_approve: Option<&Bundle>) -> Value {
+    let has_candidates = info["slots"][usize::from(slot)]["candidates"]
         .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    let ours = candidates.iter().find(|candidate| {
-        parse_receivers(candidate)
-            .is_some_and(|receivers| is_ours(&receivers, unbundled))
-    });
-    if let Some(candidate) = ours {
-        return json!({
-            "slot": slot,
-            "vote": "up",
-            "bundle": candidate["bundle"],
-        });
-    }
-    let to_sweep = if candidates.is_empty() {
-        bundle_to_sweep(height, unbundled)
-    } else if candidates.len() < MAX_CANDIDATES
-        && height.is_multiple_of(SWEEP_INTERVAL)
-    {
-        bundle_to_sweep(height / SWEEP_INTERVAL, unbundled)
-    } else {
-        None
-    };
-    match to_sweep {
+        .is_some_and(|candidates| !candidates.is_empty());
+    match to_approve {
         Some(bundle) => json!({
             "slot": slot,
             "vote": "up",
             "bundle": const_hex::encode(bundle.id()),
         }),
-        None if candidates.is_empty() => {
-            json!({ "slot": slot, "vote": "abstain" })
-        }
-        None => json!({ "slot": slot, "vote": "down" }),
+        None if has_candidates => json!({ "slot": slot, "vote": "down" }),
+        None => json!({ "slot": slot, "vote": "abstain" }),
     }
 }
 
@@ -203,82 +122,44 @@ mod tests {
     }
 
     #[test]
-    fn bundle_is_the_longest_distinct_prefix() {
-        assert!(next_bundle(&[]).is_none());
+    fn picks_the_longest_distinct_prefix() {
+        assert_eq!(pick(&[]), 0);
         let mut queue: Vec<_> = (0..MAX_BUNDLE as u8 + 3)
             .map(|idx| pending(idx, 9000))
             .collect();
-        let bundle = next_bundle(&queue).unwrap();
-        assert_eq!(bundle.receivers().len(), MAX_BUNDLE);
+        assert_eq!(pick(&queue), MAX_BUNDLE);
         queue[2] = queue[0];
-        assert_eq!(next_bundle(&queue).unwrap().receivers().len(), 2);
+        assert_eq!(pick(&queue), 2);
     }
 
     #[test]
-    fn votes_only_for_a_prefix_of_the_queue() {
-        let queue = [pending(1, 9000), pending(2, 8000), pending(3, 7000)];
-        let info = |candidate: &[PendingWithdrawal]| {
-            json!({ "slots": [{}, { "candidates": [
-                { "bundle": "aa", "receivers": receivers(candidate) },
-            ]}]})
-        };
-        // Not a multiple of the sweep interval
-        let is_up = |candidate: &[PendingWithdrawal]| {
-            let vote = vote(&info(candidate), 1, 5, &queue);
-            assert!(vote["vote"] == "down" || vote["bundle"] == "aa");
-            vote["vote"] == "up"
-        };
-        assert!(is_up(&queue));
-        assert!(is_up(&queue[..2]));
-        assert!(is_up(&[queue[1], queue[0]]));
-        assert!(!is_up(&queue[1..]));
-        assert!(!is_up(&[pending(1, 9001)]));
-    }
-
-    #[test]
-    fn votes_for_proposals_that_are_not_candidates_yet() {
-        let queue = [pending(1, 9000), pending(2, 8000), pending(3, 7000)];
-        let id = |queue: &[PendingWithdrawal]| {
-            const_hex::encode(next_bundle(queue).unwrap().id())
-        };
-        let info = |rivals: usize| {
-            let rival = json!({
-                "bundle": "aa",
-                "receivers": receivers(&[pending(9, 1)]),
-            });
-            json!({ "slots": [{}, { "candidates": vec![rival; rivals] }] })
-        };
-        // Includes proposals from when the queue was shorter
-        for (height, len) in [(3, 3), (4, 2), (5, 1), (6, 3)] {
-            let vote = vote(&info(0), 1, height, &queue);
+    fn votes_for_our_bundle_only() {
+        let ours = [pending(1, 9000), pending(2, 8000)];
+        let info = |candidates: Value| json!({ "slots": [{}, { "candidates": candidates }] });
+        let none = info(json!([]));
+        let rival = info(json!([{ "bundle": "aa" }]));
+        let bundle = to_approve(&ours, &none, 1).unwrap();
+        for info in [&none, &rival] {
+            let vote = vote(info, 1, Some(&bundle));
             assert_eq!(vote["vote"], "up");
-            assert_eq!(vote["bundle"], id(&queue[..len]));
+            assert_eq!(vote["bundle"], const_hex::encode(bundle.id()));
         }
-        assert_eq!(vote(&info(0), 1, 3, &[])["vote"], "abstain");
-        // Mostly vote against the candidates of others
-        let votes = |rivals, queue: &[PendingWithdrawal]| {
-            (0..12)
-                .map(|height| vote(&info(rivals), 1, height, queue))
-                .filter(|vote| vote["vote"] == "up")
-                .map(|vote| vote["bundle"].as_str().unwrap().to_owned())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            votes(1, &queue),
-            [id(&queue), id(&queue[..2]), id(&queue[..1])]
-        );
-        assert!(votes(MAX_CANDIDATES, &queue).is_empty());
-        assert!(votes(1, &[]).is_empty());
+        assert_eq!(vote(&none, 1, None)["vote"], "abstain");
+        assert_eq!(vote(&rival, 1, None)["vote"], "down");
     }
 
     #[test]
-    fn owed_withdrawals_are_not_bundled_again() {
-        let twin = pending(1, 9000);
-        let queue = vec![twin, twin, pending(2, 8000)];
-        let info = json!({ "owed": [
-            { "slot": 1, "receivers": receivers(&[twin]) },
-            { "slot": 2, "receivers": receivers(&[pending(2, 8000)]) },
-        ]});
-        assert_eq!(unbundled(queue, &info, 1), vec![twin, pending(2, 8000)]);
+    fn approved_bundle_is_not_approved_again() {
+        let ours = [pending(1, 9000), pending(2, 8000)];
+        let owed = |slot: u8, withdrawals| {
+            json!({ "owed": [
+                { "slot": slot, "receivers": receivers(withdrawals) },
+            ]})
+        };
+        assert!(to_approve(&ours, &owed(1, &ours), 1).is_none());
+        assert!(to_approve(&ours, &owed(1, &ours[1..]), 1).is_none());
+        assert!(to_approve(&ours, &owed(2, &ours), 1).is_some());
+        assert!(to_approve(&ours, &owed(1, &[pending(1, 1)]), 1).is_some());
+        assert!(to_approve(&[], &json!({}), 1).is_none());
     }
 }

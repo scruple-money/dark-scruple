@@ -136,17 +136,16 @@ impl BlockBuilder {
     pub fn vote(&self) -> Result<Value, Error> {
         let main_chain = self.chain.main_chain();
         let info = main_chain.drivechain_info()?;
-        let height = main_chain.tip()?.main_ref.height + 1;
-        let pending = {
+        let withdrawals = {
             let rotxn =
                 self.chain.env().read_txn().map_err(chain::Error::from)?;
             self.chain
                 .state()
-                .get_pending_withdrawals(&rotxn)
+                .get_bundle(&rotxn)
                 .map_err(chain::Error::from)?
         };
         let slot = main_chain.slot();
-        let unbundled = bundle::unbundled(pending, &info, slot);
-        Ok(bundle::vote(&info, slot, height, &unbundled))
+        let to_approve = bundle::to_approve(&withdrawals, &info, slot);
+        Ok(bundle::vote(&info, slot, to_approve.as_ref()))
     }
 }

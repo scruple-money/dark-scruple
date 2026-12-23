@@ -244,18 +244,25 @@ impl App {
         Ok(res)
     }
 
-    /// The withdrawals that should be proposed to scruple next
+    /// The withdrawals that should be proposed to scruple. They remain the
+    /// same until scruple pays them.
     pub fn next_bundle(
         &self,
     ) -> Result<Option<scruple::drivechain::Bundle>, Error> {
-        let pending = self.pending_withdrawals()?;
-        if pending.is_empty() {
+        let chain = self.node.chain();
+        let withdrawals = {
+            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
+            chain
+                .state()
+                .get_bundle(&rotxn)
+                .map_err(chain::Error::from)?
+        };
+        if withdrawals.is_empty() {
             return Ok(None);
         }
-        let main_chain = self.node.chain().main_chain();
+        let main_chain = chain.main_chain();
         let info = main_chain.drivechain_info()?;
-        let unbundled = bundle::unbundled(pending, &info, main_chain.slot());
-        Ok(bundle::next_bundle(&unbundled))
+        Ok(bundle::to_approve(&withdrawals, &info, main_chain.slot()))
     }
 
     fn parse_output(response: Value) -> Result<ScrupleOutput, Error> {

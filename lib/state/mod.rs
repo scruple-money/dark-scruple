@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 use sneed::{DatabaseUnique, RoTxn, RwTxn, UnitKey};
 
 use crate::{
+    bundle,
     consensus::MAX_BODY_SIZE,
     db::{IncompatibleVersion, MIN_DB_VERSION},
     types::{
@@ -59,6 +60,7 @@ pub struct BlockEffects {
 /// What it takes to restore the state before a block
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Undo {
+    bundle_end: u64,
     effects: BlockEffects,
     frontier: types_orchard::Frontier,
     next_withdrawal: u64,
@@ -69,6 +71,9 @@ struct Undo {
 
 #[derive(Clone)]
 pub struct State {
+    /// Position in the queue after the current bundle, which consists of all
+    /// pending withdrawals before that
+    bundle_end: DatabaseUnique<UnitKey, SerdeBincode<u64>>,
     /// Effects of blocks in the active chain
     undo: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Undo>>,
     /// Hashes of blocks in the active chain
@@ -89,7 +94,7 @@ pub struct State {
 }
 
 impl State {
-    pub const NUM_DBS: u32 = Orchard::NUM_DBS + 7;
+    pub const NUM_DBS: u32 = Orchard::NUM_DBS + 8;
 
     pub fn new<Tls>(env: &sneed::Env<Tls>) -> Result<Self, Error> {
         let mut rwtxn = env.write_txn()?;
@@ -106,6 +111,7 @@ impl State {
             None => version.put(&mut rwtxn, &(), &*VERSION)?,
         }
         let res = Self {
+            bundle_end: DatabaseUnique::create(env, &mut rwtxn, "bundle_end")?,
             undo: DatabaseUnique::create(env, &mut rwtxn, "undo")?,
             height_to_hash: DatabaseUnique::create(
                 env,
@@ -182,6 +188,44 @@ impl State {
             .iter(rotxn)?
             .map(|(_, withdrawal)| Ok(withdrawal))
             .collect()?)
+    }
+
+    fn get_bundle_end(&self, rotxn: &RoTxn) -> Result<u64, Error> {
+        Ok(self.bundle_end.try_get(rotxn, &())?.unwrap_or(0))
+    }
+
+    /// The withdrawals that scruple should pay next, oldest first. They stay
+    /// the same until scruple pays them, whatever else is added to the queue.
+    /// Empty only if there are no pending withdrawals.
+    pub fn get_bundle(
+        &self,
+        rotxn: &RoTxn,
+    ) -> Result<Vec<PendingWithdrawal>, Error> {
+        let bundle_end = self.get_bundle_end(rotxn)?;
+        Ok(self
+            .pending_withdrawals
+            .iter(rotxn)?
+            .take_while(|(position, _)| Ok(*position < bundle_end))
+            .map(|(_, withdrawal)| Ok(withdrawal))
+            .collect()?)
+    }
+
+    /// Pick the next bundle if scruple paid all of the current one
+    fn update_bundle(&self, rwtxn: &mut RwTxn) -> Result<(), Error> {
+        if !self.get_bundle(rwtxn)?.is_empty() {
+            return Ok(());
+        }
+        let (positions, pending): (Vec<u64>, Vec<PendingWithdrawal>) = self
+            .pending_withdrawals
+            .iter(rwtxn)?
+            .take(scruple::drivechain::MAX_BUNDLE)
+            .collect::<Vec<_>>()?
+            .into_iter()
+            .unzip();
+        if let Some(last) = bundle::pick(&pending).checked_sub(1) {
+            self.bundle_end.put(rwtxn, &(), &(positions[last] + 1))?;
+        }
+        Ok(())
     }
 
     /// Effects of a block in the active chain
@@ -320,6 +364,7 @@ impl State {
         let mut next_withdrawal =
             self.next_withdrawal.try_get(rwtxn, &())?.unwrap_or(0);
         let mut undo = Undo {
+            bundle_end: self.get_bundle_end(rwtxn)?,
             effects: BlockEffects::default(),
             frontier: frontier.clone(),
             next_withdrawal,
@@ -424,6 +469,7 @@ impl State {
             .ok_or(InvalidBlock::from(AmountOverflowError))?;
         self.next_withdrawal.put(rwtxn, &(), &next_withdrawal)?;
         self.pool_value.put(rwtxn, &(), &pool_value)?;
+        self.update_bundle(rwtxn)?;
         Ok((frontier, undo))
     }
 
@@ -496,6 +542,7 @@ impl State {
             return Err(Error::NotTip(block_hash.0));
         }
         let Undo {
+            bundle_end,
             effects,
             frontier,
             next_withdrawal,
@@ -525,6 +572,7 @@ impl State {
         {
             self.pending_withdrawals.put(rwtxn, position, withdrawal)?;
         }
+        self.bundle_end.put(rwtxn, &(), &bundle_end)?;
         self.next_withdrawal.put(rwtxn, &(), &next_withdrawal)?;
         self.pool_value.put(rwtxn, &(), &pool_value)?;
         Ok(())
