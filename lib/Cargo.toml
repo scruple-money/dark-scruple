@@ -38,6 +38,7 @@ tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["join-map", "rt"] }
 tracing = { workspace = true }
 transitive = { workspace = true }
+ureq = { workspace = true }
 url = { workspace = true }
 zip32 = { workspace = true }
 

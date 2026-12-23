@@ -9,7 +9,7 @@ version.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 borsh = { workspace = true }
-clap = { workspace = true, features = ["derive"] }
+clap = { workspace = true, features = ["derive", "env"] }
 const-hex = { workspace = true }
 dirs = { workspace = true }
 futures = { workspace = true }

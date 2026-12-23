@@ -228,6 +228,7 @@ fn main() -> anyhow::Result<()> {
         main_chain: config.main_chain,
         mine: config.mine,
         miner: config.miner,
+        pool: config.pool,
         mnemonic_seed_phrase_path: config.mnemonic_seed_phrase_path,
         net_addr: config.net_addr,
         network_magic_override: config.network_magic_override,

@@ -20,36 +20,27 @@ use scruple::{
     pow::{PowError, RandomXEngine, hash_meets_target},
     types::Block as ScrupleBlock,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use thiserror::Error;
 
 use crate::{
-    bundle,
-    chain::{self, Candidate, Chain},
+    block_builder::{self, BlockBuilder, BlockTemplate},
+    chain::{self, Chain},
     mainchain,
-    types::{
-        Amount, AuxProof, Block, BlockHash, Body, Coinbase, Hash, Network,
-        ScrupleAddress, orchard,
-    },
+    types::{AuxProof, Hash, Network, ScrupleAddress},
     util::ErrorChain,
-    wallet::{self, Wallet},
+    wallet::Wallet,
 };
-
-/// Number of scruple blocks that must follow the scruple block that we refer
-/// to, so that short scruple reorgs do not disconnect our blocks
-const MAIN_REF_CONFIRMATIONS: u64 = 2;
 
 /// Time to work on a block before including new transactions
 const ROUND_DURATION: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Error)]
 pub enum Error {
+    #[error("failed to build a block")]
+    BlockBuilder(#[from] block_builder::Error),
     #[error("blockchain error")]
     Chain(#[from] chain::Error),
-    #[error("failed to create coinbase")]
-    CoinbaseBuild(#[from] orchard::BuildError),
-    #[error("failed to create coinbase output")]
-    CoinbaseOutput(#[from] orchard::OutputError),
     #[error("io error")]
     Io(#[from] std::io::Error),
     #[error("scruple miner key error: {0}")]
@@ -60,8 +51,6 @@ pub enum Error {
     Pow(PowError),
     #[error("invalid block template from scruple")]
     Template,
-    #[error("wallet error")]
-    Wallet(#[from] wallet::Error),
 }
 
 impl From<PowError> for Error {
@@ -81,31 +70,21 @@ pub struct Config {
     pub vote: bool,
 }
 
-/// Creating a coinbase takes a while, so it is reused as long as possible
-struct CachedCoinbase {
-    prev_side_hash: Option<BlockHash>,
-    fees: Amount,
-    coinbase: Coinbase,
-}
-
 /// Work for a single round
 struct Work {
     scruple_block: ScrupleBlock,
     scruple_height: u64,
     seed: Hash,
-    /// Block that is complete except for its proof of work
-    header: crate::types::Header,
-    body: Body,
+    template: BlockTemplate,
     leaves: Vec<Hash>,
 }
 
 pub struct Miner {
+    builder: BlockBuilder,
     chain: Chain,
     config: Config,
     engine: RandomXEngine,
-    coinbase: Option<CachedCoinbase>,
     miner_pk: [u8; 83],
-    wallet: Wallet,
 }
 
 /// Read the seed of the key that receives scruple block rewards, or create it
@@ -142,90 +121,23 @@ impl Miner {
         let seed = read_or_create_key_seed(key_seed_path)?;
         let (miner_pk, _) = generate_keypair_from_seed(seed);
         Ok(Self {
+            builder: BlockBuilder::new(chain.clone(), wallet),
             chain,
             config,
             engine: RandomXEngine::new(),
-            coinbase: None,
             miner_pk,
-            wallet,
         })
     }
 
-    /// Pays the fees to a shielded output of the wallet
-    fn get_coinbase(
-        &mut self,
-        candidate: &Candidate,
-    ) -> Result<Coinbase, Error> {
-        let Candidate {
-            height,
-            prev_side_hash,
-            fees,
-            ..
-        } = *candidate;
-        if fees == Amount::ZERO {
-            return Ok(Coinbase::default());
-        }
-        if let Some(cached) = &self.coinbase
-            && cached.prev_side_hash == prev_side_hash
-            && cached.fees == fees
-        {
-            return Ok(cached.coinbase.clone());
-        }
-        let mut rng = rand::rng();
-        let mut builder = orchard::Builder::new_coinbase()?;
-        builder.add_output(
-            None,
-            self.wallet.get_internal_address()?,
-            orchard::NoteValue::from_raw(fees.to_grains()),
-            [0; wallet::MEMO_SIZE],
-        )?;
-        let (bundle, _metadata) = builder
-            .build(&mut rng, None)?
-            .expect("the bundle has an output");
-        let bundle = bundle.create_proof(&mut rng)?;
-        let sighash = Coinbase::sighash(height, prev_side_hash, &bundle);
-        let coinbase = Coinbase {
-            orchard_bundle: Some(bundle.apply_signatures(
-                &mut rng,
-                sighash,
-                &[],
-            )?),
-        };
-        self.coinbase = Some(CachedCoinbase {
-            prev_side_hash,
-            fees,
-            coinbase: coinbase.clone(),
-        });
-        Ok(coinbase)
-    }
-
-    fn get_votes(&self) -> Result<Vec<Value>, Error> {
-        if !self.config.vote {
-            return Ok(Vec::new());
-        }
-        let main_chain = self.chain.main_chain();
-        let info = main_chain.drivechain_info()?;
-        let pending = {
-            let rotxn =
-                self.chain.env().read_txn().map_err(chain::Error::from)?;
-            self.chain
-                .state()
-                .get_pending_withdrawals(&rotxn)
-                .map_err(chain::Error::from)?
-        };
-        let slot = main_chain.slot();
-        let unbundled = bundle::unbundled(pending, &info, slot);
-        Ok(vec![bundle::vote(&info, slot, &unbundled)])
-    }
-
     fn get_work(&mut self) -> Result<Work, Error> {
-        let candidate = self.chain.get_candidate(MAIN_REF_CONFIRMATIONS)?;
-        let body = Body {
-            coinbase: self.get_coinbase(&candidate)?,
-            transactions: candidate.transactions.clone(),
+        let template = self.builder.build()?;
+        let block_hash = template.header.hash();
+        let leaves = vec![aux_leaf(self.chain.chain_id(), &block_hash.0)];
+        let votes = if self.config.vote {
+            vec![self.builder.vote()?]
+        } else {
+            Vec::new()
         };
-        let header = self.chain.build_header(&candidate, &body)?;
-        let leaves = vec![aux_leaf(self.chain.chain_id(), &header.hash().0)];
         let main_chain = self.chain.main_chain();
         let network = main_chain.network();
         let root = aux_root(&leaves);
@@ -240,11 +152,11 @@ impl Miner {
                 (address, None)
             }
         };
-        let template = main_chain.call(
+        let scruple_template = main_chain.call(
             "get_block_template",
             json!({
                 "address": address,
-                "votes": self.get_votes()?,
+                "votes": votes,
                 "merge_mine": {
                     "miner_pk": const_hex::encode(self.miner_pk),
                     "aux_root": const_hex::encode(root),
@@ -253,13 +165,15 @@ impl Miner {
             }),
         )?;
         let parse_template = || {
-            let block = template["block_hex"].as_str()?;
+            let block = scruple_template["block_hex"].as_str()?;
             let block = const_hex::decode(block).ok()?;
             Some((
                 ScrupleBlock::from_bytes(&block).ok()?,
-                template["height"].as_u64()?,
-                const_hex::decode_to_array(template["seed_hash"].as_str()?)
-                    .ok()?,
+                scruple_template["height"].as_u64()?,
+                const_hex::decode_to_array(
+                    scruple_template["seed_hash"].as_str()?,
+                )
+                .ok()?,
             ))
         };
         let (mut scruple_block, scruple_height, seed) =
@@ -281,8 +195,7 @@ impl Miner {
             scruple_block,
             scruple_height,
             seed,
-            header,
-            body,
+            template,
             leaves,
         })
     }
@@ -295,11 +208,7 @@ impl Miner {
             &work.leaves,
             0,
         );
-        let block = Block {
-            header: work.header,
-            aux_proof: AuxProof(aux_proof),
-            body: work.body,
-        };
+        let block = work.template.into_block(AuxProof(aux_proof));
         tracing::info!(
             block_hash = %block.header.hash(),
             height = block.header.height,
@@ -334,7 +243,8 @@ impl Miner {
             let pow_hash = self.engine.hash_header(work.seed, header)?;
             let is_scruple_block =
                 hash_meets_target(&pow_hash, header.target_bits)?;
-            let is_block = hash_meets_target(&pow_hash, work.header.bits)?;
+            let is_block =
+                hash_meets_target(&pow_hash, work.template.header.bits)?;
             if is_scruple_block {
                 let block = const_hex::encode(work.scruple_block.to_bytes());
                 let res = self

@@ -1,15 +1,24 @@
 #!/usr/bin/env python3
 """End-to-end test against a real scruple devnet node.
 
-Runs a scruple node and thunder-orchard nodes, with merge-mining, and checks:
-deposit, private payment, fees paid to a private coinbase, withdrawal, bundle
-proposal, votes and payout, sync from scratch, and restoring a wallet from its
-seed.
+Runs a scruple node and thunder-orchard nodes, with merge-mining.
+
+Usage: devnet.py [chain|pool]
+
+chain (default): deposit, private payment, fees paid to a private coinbase,
+withdrawal, bundle proposal, votes and payout, sync from scratch, restoring a
+wallet from its seed, and reorgs of both chains.
+
+pool: a scruple mining pool mines for a node that does not mine, which gets the
+fees, and votes for a withdrawal until it is paid.
+
+The two are independent, and can run at the same time.
 
 Environment variables:
   SCRUPLE              scruple binary (default: `scruple` in PATH)
   THUNDER_ORCHARD_APP  default: target/release/thunder_orchard_app
   THUNDER_ORCHARD_CLI  default: target/release/thunder_orchard_app_cli
+  SCRUPLE_POOL         scruple-pool binary, only for `pool`
   KEEP_DIR             keep the data and logs in this directory
 """
 
@@ -32,6 +41,7 @@ APP = os.environ.get(
 CLI = os.environ.get(
     "THUNDER_ORCHARD_CLI", ROOT / "target/release/thunder_orchard_app_cli"
 )
+SCRUPLE_POOL = os.environ.get("SCRUPLE_POOL")
 SLOT = 1
 COIN = 100_000_000
 FEE = 1_000
@@ -200,6 +210,47 @@ class Node:
         return self.json("balance")["available_grains"]
 
 
+class Pool:
+    """A scruple mining pool, and a miner that uses it"""
+
+    def __init__(self, dir, scruple, wallet):
+        self.dir = dir
+        self.data_dir = dir / "pool"
+        listen = f"127.0.0.1:{free_port()}"
+        self.url = f"http://{listen}"
+        self.ws_url = f"ws://{listen}/ws"
+        spawn(
+            "pool",
+            [
+                SCRUPLE_POOL, "--network", "devnet", "--data-dir",
+                self.data_dir, "--listen", listen, "--rpc", scruple.rpc,
+                "--scruple-dir", scruple.dir, "--wallet", wallet,
+            ],
+            dir,
+        )  # fmt: skip
+        wait_for("pool is running", self.token)
+
+    def hook(self):
+        config = self.data_dir / "config.json"
+        if not config.exists():
+            return None
+        return json.loads(config.read_text())["hooks"][SLOT]
+
+    def token(self):
+        hook = self.hook()
+        return hook and hook["token"]
+
+    def start_miner(self, address):
+        spawn(
+            "pool-miner",
+            [
+                SCRUPLE, "mine", "--network", "devnet", "--pool", self.ws_url,
+                "--to", address, "--threads", "1",
+            ],
+            self.dir,
+        )  # fmt: skip
+
+
 def announce(node, scruple, output):
     """Announce an output once it is confirmed, unless miners swept it already,
     as a scruple node may do on its own if it created the output"""
@@ -211,23 +262,24 @@ def announce(node, scruple, output):
     )
 
 
-def test(dir):
+# BIP39 test vectors
+MNEMONICS = [
+    "abandon " * 11 + "about",
+    "legal winner thank year wave sausage worth useful legal winner thank "
+    "yellow",
+]
+
+
+def start(dir):
+    """Alice merge-mines, bob follows, and the scruple treasury exists"""
     scruple = Scruple("scruple", dir)
     miner_wallet, miner_address = scruple.new_wallet("miner")
-    _, payout_address = scruple.new_wallet("payout")
-
-    # BIP39 test vectors
-    mnemonics = [
-        "abandon " * 11 + "about",
-        "legal winner thank year wave sausage worth useful legal winner thank "
-        "yellow",
-    ]
     alice = Node(
-        "alice", dir, scruple, mnemonics[0],
+        "alice", dir, scruple, MNEMONICS[0],
         ["--mine", "--mine-scruple-payout", miner_address],
     )  # fmt: skip
     bob = Node(
-        "bob", dir, scruple, mnemonics[1], ["--add-peer", alice.net_addr]
+        "bob", dir, scruple, MNEMONICS[1], ["--add-peer", alice.net_addr]
     )
 
     wait_for(
@@ -245,19 +297,27 @@ def test(dir):
     )
     wait_for("treasury exists", lambda: not scruple.bootstrap_address())
 
-    def deposit(value):
-        address = alice.cli("get-new-deposit-address")
-        output = alice.json("create-deposit-output", address)
-        wait_for(
-            "deposit is sent",
-            lambda: scruple.send(miner_wallet, output["address"], value),
-        )
-        announce(alice, scruple, output)
-        return address
+    return scruple, miner_wallet, miner_address, alice, bob
+
+
+def deposit(node, scruple, wallet, value):
+    address = node.cli("get-new-deposit-address")
+    output = node.json("create-deposit-output", address)
+    wait_for(
+        "deposit is sent",
+        lambda: scruple.send(wallet, output["address"], value),
+    )
+    announce(node, scruple, output)
+    return address
+
+
+def test_chain(dir):
+    scruple, miner_wallet, miner_address, alice, bob = start(dir)
+    _, payout_address = scruple.new_wallet("payout")
 
     # Deposit
     value = 2 * COIN
-    deposit_address = deposit(value)
+    deposit_address = deposit(alice, scruple, miner_wallet, value)
     wait_for("deposit is credited", lambda: alice.balance() == value)
     wait_for("deposit is spendable", lambda: alice.available() == value)
     assert int(bob.cli("sidechain-wealth")) == value
@@ -307,7 +367,7 @@ def test(dir):
         "withdrawal is paid",
         lambda: not bob.json("pending-withdrawals")
         and not alice.json("pending-withdrawals"),
-        timeout=400,
+        timeout=90,
     )
     balance = scruple.cli("balance", "--wallet", dir / "payout.json")
     log(f"scruple balance of the receiver: {balance}")
@@ -318,7 +378,7 @@ def test(dir):
     assert bob_balance == paid - withdrawn - FEE
     stop(bob.process)
     carol = Node(
-        "carol", dir, scruple, mnemonics[1], ["--add-peer", alice.net_addr]
+        "carol", dir, scruple, MNEMONICS[1], ["--add-peer", alice.net_addr]
     )
     wait_for(
         "a new node syncs, and restores the wallet",
@@ -326,7 +386,7 @@ def test(dir):
     )
 
     # A node that was offline catches up
-    bob = Node("bob", dir, scruple, mnemonics[1], [])
+    bob = Node("bob", dir, scruple, MNEMONICS[1], [])
     wait_for(
         "bob catches up using known peers",
         lambda: bob.tip() == alice.tip() and bob.balance() == bob_balance,
@@ -355,7 +415,7 @@ def test(dir):
     alice.cli("set-mining", "false")
     fork = scruple.fork("fork")
     alice.cli("set-mining", "true")
-    deposit(COIN)
+    deposit(alice, scruple, miner_wallet, COIN)
     wait_for(
         "deposit is credited on all nodes",
         lambda: all(
@@ -391,12 +451,75 @@ def test(dir):
     )
 
 
+def test_pool(dir):
+    """Bob does not mine, but has a pool mine for him. Alice only pays."""
+    assert SCRUPLE_POOL, "SCRUPLE_POOL is not set"
+    scruple, wallet, address, alice, bob = start(dir)
+    deposit(alice, scruple, wallet, 2 * COIN)
+    wait_for("deposit is spendable", lambda: alice.available() == 2 * COIN)
+    alice.cli("set-mining", "false")
+    # Allow the miner to finish what it is doing
+    time.sleep(4)
+    pool = Pool(dir, scruple, wallet)
+    stop(bob.process)
+    bob = Node(
+        "bob", dir, scruple, MNEMONICS[1],
+        [
+            "--add-peer", alice.net_addr, "--pool", pool.url, "--pool-token",
+            pool.token(),
+        ],
+    )  # fmt: skip
+    height = int(alice.cli("get-blockcount"))
+    pool.start_miner(address)
+    wait_for(
+        "the pool mines for bob, and alice follows",
+        lambda: int(alice.cli("get-blockcount")) >= height + 5
+        and alice.tip() == bob.tip(),
+    )
+    assert pool.token() not in (dir / "bob.log").read_text(), "token is logged"
+
+    # Bob gets the fee of a transaction, and the pool votes for its withdrawal
+    bob_balance = bob.balance()
+    withdrawn = COIN // 8
+    _, payout_address = scruple.new_wallet("pool-payout")
+    wait_for("alice can spend", lambda: alice.available() > withdrawn + FEE)
+    alice.cli(
+        "create-withdrawal", payout_address, "--amount-grains", withdrawn,
+        "--fee-grains", FEE,
+    )  # fmt: skip
+    wait_for(
+        "bob gets the fee of a block from the pool",
+        lambda: bob.balance() == bob_balance + FEE,
+    )
+    proposal = wait_for(
+        "alice knows about the block",
+        lambda: alice.json("create-proposal-output"),
+    )
+    wait_for(
+        "bundle is proposed",
+        lambda: scruple.send(wallet, proposal["address"], 100_000),
+    )
+    announce(alice, scruple, proposal)
+    wait_for(
+        "withdrawal is paid after the votes of the pool",
+        lambda: not alice.json("pending-withdrawals")
+        and not bob.json("pending-withdrawals"),
+        timeout=90,
+    )
+    balance = scruple.cli("balance", "--wallet", dir / "pool-payout.json")
+    assert "0.125" in balance, balance
+
+
 def main():
+    tests = {"chain": test_chain, "pool": test_pool}
+    name = sys.argv[1] if len(sys.argv) > 1 else "chain"
+    if name not in tests or len(sys.argv) > 2:
+        sys.exit("usage: devnet.py [chain|pool]")
     keep = os.environ.get("KEEP_DIR")
     dir = Path(keep or tempfile.mkdtemp(prefix="thunder-orchard-devnet-"))
     dir.mkdir(parents=True, exist_ok=True)
     try:
-        test(dir)
+        tests[name](dir)
         log("all tests passed")
     except BaseException as err:
         if isinstance(err, subprocess.CalledProcessError):

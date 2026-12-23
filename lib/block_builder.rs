@@ -1,0 +1,152 @@
+//! Builds the blocks that we want to be mined, by ourselves or by a pool
+
+use serde_json::Value;
+use thiserror::Error;
+
+use crate::{
+    bundle,
+    chain::{self, Candidate, Chain},
+    mainchain,
+    types::{Amount, Block, BlockHash, Body, Coinbase, Header, orchard},
+    wallet::{self, Wallet},
+};
+
+/// Number of scruple blocks that must follow the scruple block that we refer
+/// to, so that short scruple reorgs do not disconnect our blocks
+const MAIN_REF_CONFIRMATIONS: u64 = 2;
+
+#[derive(Debug, Error)]
+pub enum Error {
+    #[error("blockchain error")]
+    Chain(#[from] chain::Error),
+    #[error("failed to create coinbase")]
+    CoinbaseBuild(#[from] orchard::BuildError),
+    #[error("failed to create coinbase output")]
+    CoinbaseOutput(#[from] orchard::OutputError),
+    #[error(transparent)]
+    MainChain(#[from] mainchain::Error),
+    #[error("wallet error")]
+    Wallet(#[from] wallet::Error),
+}
+
+/// Creating a coinbase takes a while, so it is reused as long as possible
+struct CachedCoinbase {
+    prev_side_hash: Option<BlockHash>,
+    fees: Amount,
+    coinbase: Coinbase,
+}
+
+/// A block that is complete except for its proof of work
+#[derive(Clone, Debug)]
+pub struct BlockTemplate {
+    pub header: Header,
+    pub body: Body,
+}
+
+impl BlockTemplate {
+    pub fn into_block(self, aux_proof: crate::types::AuxProof) -> Block {
+        Block {
+            header: self.header,
+            aux_proof,
+            body: self.body,
+        }
+    }
+}
+
+pub struct BlockBuilder {
+    chain: Chain,
+    coinbase: Option<CachedCoinbase>,
+    /// Receives the fees
+    wallet: Wallet,
+}
+
+impl BlockBuilder {
+    pub fn new(chain: Chain, wallet: Wallet) -> Self {
+        Self {
+            chain,
+            coinbase: None,
+            wallet,
+        }
+    }
+
+    pub fn chain(&self) -> &Chain {
+        &self.chain
+    }
+
+    /// Pays the fees to a shielded output of the wallet
+    fn get_coinbase(
+        &mut self,
+        candidate: &Candidate,
+    ) -> Result<Coinbase, Error> {
+        let Candidate {
+            height,
+            prev_side_hash,
+            fees,
+            ..
+        } = *candidate;
+        if fees == Amount::ZERO {
+            return Ok(Coinbase::default());
+        }
+        if let Some(cached) = &self.coinbase
+            && cached.prev_side_hash == prev_side_hash
+            && cached.fees == fees
+        {
+            return Ok(cached.coinbase.clone());
+        }
+        let mut rng = rand::rng();
+        let mut builder = orchard::Builder::new_coinbase()?;
+        builder.add_output(
+            None,
+            self.wallet.get_internal_address()?,
+            orchard::NoteValue::from_raw(fees.to_grains()),
+            [0; wallet::MEMO_SIZE],
+        )?;
+        let (bundle, _metadata) = builder
+            .build(&mut rng, None)?
+            .expect("the bundle has an output");
+        let bundle = bundle.create_proof(&mut rng)?;
+        let sighash = Coinbase::sighash(height, prev_side_hash, &bundle);
+        let coinbase = Coinbase {
+            orchard_bundle: Some(bundle.apply_signatures(
+                &mut rng,
+                sighash,
+                &[],
+            )?),
+        };
+        self.coinbase = Some(CachedCoinbase {
+            prev_side_hash,
+            fees,
+            coinbase: coinbase.clone(),
+        });
+        Ok(coinbase)
+    }
+
+    /// The next block. Returns the same block again unless something changed.
+    pub fn build(&mut self) -> Result<BlockTemplate, Error> {
+        let candidate = self.chain.get_candidate(MAIN_REF_CONFIRMATIONS)?;
+        let body = Body {
+            coinbase: self.get_coinbase(&candidate)?,
+            transactions: candidate.transactions.clone(),
+        };
+        let header = self.chain.build_header(&candidate, &body)?;
+        Ok(BlockTemplate { header, body })
+    }
+
+    /// How a scruple block should vote on the withdrawal bundles of our slot
+    pub fn vote(&self) -> Result<Value, Error> {
+        let main_chain = self.chain.main_chain();
+        let info = main_chain.drivechain_info()?;
+        let height = main_chain.tip()?.main_ref.height + 1;
+        let pending = {
+            let rotxn =
+                self.chain.env().read_txn().map_err(chain::Error::from)?;
+            self.chain
+                .state()
+                .get_pending_withdrawals(&rotxn)
+                .map_err(chain::Error::from)?
+        };
+        let slot = main_chain.slot();
+        let unbundled = bundle::unbundled(pending, &info, slot);
+        Ok(bundle::vote(&info, slot, height, &unbundled))
+    }
+}

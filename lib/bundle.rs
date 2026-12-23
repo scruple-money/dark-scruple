@@ -10,10 +10,14 @@
 //! Which bundle to vote for is a policy, not a consensus rule: a candidate is
 //! ours if its receivers are exactly the first pending withdrawals. New
 //! withdrawals only join the end of the queue, so a candidate that was
-//! proposed from the queue keeps matching for its whole voting period.
+//! proposed from the queue keeps matching for its whole voting window.
+//!
+//! Scruple miners only sweep a proposal, which makes it a candidate, while
+//! they vote for that very bundle. So we have to vote for our bundles before
+//! they are candidates.
 
 use scruple::{
-    drivechain::{Bundle, MAX_BUNDLE},
+    drivechain::{Bundle, MAX_BUNDLE, MAX_CANDIDATES},
     types::Output,
 };
 use serde_json::{Value, json};
@@ -99,10 +103,37 @@ fn is_ours(receivers: &[Output], unbundled: &[PendingWithdrawal]) -> bool {
     !receivers.is_empty() && ours == theirs
 }
 
-/// Our vote for a block template: up on the first candidate that is ours, down
-/// if there are only other candidates, abstain if there are none.
+/// The bundle whose proposal should be swept by the scruple block at `height`.
+///
+/// Usually, a proposal is for the longest prefix of the queue. But if the
+/// queue grew since, then it is for a shorter one, and we do not know which.
+/// So take turns, starting with the longest.
+fn bundle_to_sweep(
+    height: u64,
+    unbundled: &[PendingWithdrawal],
+) -> Option<Bundle> {
+    let mut receivers = prefix(unbundled, MAX_BUNDLE);
+    let count = receivers.len() as u64;
+    let turn = height.checked_rem(count)?;
+    receivers.truncate((count - turn) as usize);
+    Bundle::new(receivers)
+}
+
+/// Our vote for a template of the scruple block at `height`: up on the first
+/// candidate that is ours. If there is none, up on a bundle of ours, so that
+/// its proposal is swept.
+///
+/// The latter abstains on the candidates of others, so if there are any, then
+/// mostly vote down instead. Abstain if there is nothing to vote on.
 /// `info` is scruple's `drivechain_info`.
-pub fn vote(info: &Value, slot: u8, unbundled: &[PendingWithdrawal]) -> Value {
+pub fn vote(
+    info: &Value,
+    slot: u8,
+    height: u64,
+    unbundled: &[PendingWithdrawal],
+) -> Value {
+    /// With other candidates, one in this many blocks may sweep a proposal
+    const SWEEP_INTERVAL: u64 = 4;
     let candidates = info["slots"][usize::from(slot)]["candidates"]
         .as_array()
         .map(Vec::as_slice)
@@ -111,11 +142,27 @@ pub fn vote(info: &Value, slot: u8, unbundled: &[PendingWithdrawal]) -> Value {
         parse_receivers(candidate)
             .is_some_and(|receivers| is_ours(&receivers, unbundled))
     });
-    match ours {
-        Some(candidate) => json!({
+    if let Some(candidate) = ours {
+        return json!({
             "slot": slot,
             "vote": "up",
             "bundle": candidate["bundle"],
+        });
+    }
+    let to_sweep = if candidates.is_empty() {
+        bundle_to_sweep(height, unbundled)
+    } else if candidates.len() < MAX_CANDIDATES
+        && height.is_multiple_of(SWEEP_INTERVAL)
+    {
+        bundle_to_sweep(height / SWEEP_INTERVAL, unbundled)
+    } else {
+        None
+    };
+    match to_sweep {
+        Some(bundle) => json!({
+            "slot": slot,
+            "vote": "up",
+            "bundle": const_hex::encode(bundle.id()),
         }),
         None if candidates.is_empty() => {
             json!({ "slot": slot, "vote": "abstain" })
@@ -175,16 +222,53 @@ mod tests {
                 { "bundle": "aa", "receivers": receivers(candidate) },
             ]}]})
         };
+        // Not a multiple of the sweep interval
         let is_up = |candidate: &[PendingWithdrawal]| {
-            vote(&info(candidate), 1, &queue)["vote"] == "up"
+            let vote = vote(&info(candidate), 1, 5, &queue);
+            assert!(vote["vote"] == "down" || vote["bundle"] == "aa");
+            vote["vote"] == "up"
         };
         assert!(is_up(&queue));
         assert!(is_up(&queue[..2]));
         assert!(is_up(&[queue[1], queue[0]]));
         assert!(!is_up(&queue[1..]));
         assert!(!is_up(&[pending(1, 9001)]));
-        let none = json!({ "slots": [{}, { "candidates": [] }] });
-        assert_eq!(vote(&none, 1, &queue)["vote"], "abstain");
+    }
+
+    #[test]
+    fn votes_for_proposals_that_are_not_candidates_yet() {
+        let queue = [pending(1, 9000), pending(2, 8000), pending(3, 7000)];
+        let id = |queue: &[PendingWithdrawal]| {
+            const_hex::encode(next_bundle(queue).unwrap().id())
+        };
+        let info = |rivals: usize| {
+            let rival = json!({
+                "bundle": "aa",
+                "receivers": receivers(&[pending(9, 1)]),
+            });
+            json!({ "slots": [{}, { "candidates": vec![rival; rivals] }] })
+        };
+        // Includes proposals from when the queue was shorter
+        for (height, len) in [(3, 3), (4, 2), (5, 1), (6, 3)] {
+            let vote = vote(&info(0), 1, height, &queue);
+            assert_eq!(vote["vote"], "up");
+            assert_eq!(vote["bundle"], id(&queue[..len]));
+        }
+        assert_eq!(vote(&info(0), 1, 3, &[])["vote"], "abstain");
+        // Mostly vote against the candidates of others
+        let votes = |rivals, queue: &[PendingWithdrawal]| {
+            (0..12)
+                .map(|height| vote(&info(rivals), 1, height, queue))
+                .filter(|vote| vote["vote"] == "up")
+                .map(|vote| vote["bundle"].as_str().unwrap().to_owned())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            votes(1, &queue),
+            [id(&queue), id(&queue[..2]), id(&queue[..1])]
+        );
+        assert!(votes(MAX_CANDIDATES, &queue).is_empty());
+        assert!(votes(1, &[]).is_empty());
     }
 
     #[test]

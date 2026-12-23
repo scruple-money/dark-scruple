@@ -8,7 +8,7 @@ use std::{
 
 use clap::{Arg, Parser};
 use thunder_orchard::{
-    mainchain, miner,
+    mainchain, miner, pool,
     types::{Network, ScrupleAddress, net::DEFAULT_PORT},
 };
 
@@ -30,6 +30,7 @@ pub struct Config {
     pub net_addr: SocketAddr,
     pub network_magic_override:
         Option<thunder_orchard::net::peer_message::MagicBytes>,
+    pub pool: Option<pool::Config>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
@@ -53,6 +54,7 @@ impl Config {
             mnemonic_seed_phrase_path,
             net_addr,
             network_magic_override,
+            pool,
             private_rpc_addr,
             rpc_addr,
             server_names,
@@ -83,6 +85,7 @@ impl Config {
             network_magic_override = network_magic_override.map(|magic|
                 tracing::field::display(const_hex::encode(magic))
             ),
+            pool = pool.as_ref().map(tracing::field::debug),
             %private_rpc_addr,
             %rpc_addr,
             ?server_names,
@@ -223,7 +226,7 @@ pub(super) struct Cli {
     /// directory.
     #[arg(long)]
     mine_scruple_payout: Option<ScrupleAddress>,
-    /// Do not vote on withdrawal bundles when mining
+    /// Do not vote on withdrawal bundles when mining, or through the pool
     #[arg(long)]
     mine_without_voting: bool,
 
@@ -239,6 +242,14 @@ pub(super) struct Cli {
     /// Manually provide the network magic bytes
     #[arg(long, value_parser = parse_network_magic)]
     network_magic: Option<[u8; 4]>,
+    /// Have a scruple mining pool merge-mine this chain, and vote for its
+    /// withdrawal bundles. This is the base URL of the pool, for example
+    /// `http://pool.example:8334`.
+    #[arg(long, requires = "pool_token")]
+    pool: Option<url::Url>,
+    /// Token of this chain's drivechain slot, from the operator of the pool
+    #[arg(long, env = "THUNDER_ORCHARD_POOL_TOKEN", hide_env_values = true)]
+    pool_token: Option<String>,
     /// Socket address to host the private RPC server
     #[arg(default_value_t = DEFAULT_RPC_ADDR, long, short)]
     private_rpc_addr: SocketAddr,
@@ -327,6 +338,13 @@ impl Cli {
             mnemonic_seed_phrase_path: self.mnemonic_seed_phrase_path,
             net_addr: self.net_addr,
             network_magic_override: self.network_magic,
+            pool: self.pool.zip(self.pool_token).map(|(url, token)| {
+                pool::Config {
+                    url,
+                    token,
+                    vote: !self.mine_without_voting,
+                }
+            }),
             private_rpc_addr: self.private_rpc_addr,
             rpc_addr: self.rpc_addr,
             server_names: HashSet::from_iter(self.server_names),

@@ -53,6 +53,22 @@ both chains. Scruple block rewards are paid to `--mine-scruple-payout`, and the
 fees of this chain to the wallet. Miners vote for bundles that pay the oldest
 pending withdrawals, unless started with `--mine-without-voting`.
 
+### Mining through a pool
+
+A scruple mining pool that supports hooks (`scruple-pool`) can mine this chain
+too. All of its miners contribute, and each scruple block that it mines votes
+for our withdrawals. The operator of the pool provides the token of our
+drivechain slot.
+
+```bash
+$ export THUNDER_ORCHARD_POOL_TOKEN=<TOKEN>
+$ cargo run --release --bin thunder_orchard_app -- --pool http://pool.example:8334
+```
+
+The node sends only the hash of the next block and its vote to the pool, using
+`scruple-mm-hook-v1`. The fees are paid to the wallet of the node. Neither
+`--mine` nor `set-mining` is needed, they are for mining without a pool.
+
 ### Deposits
 
 1. `get-new-deposit-address`
@@ -73,8 +89,8 @@ deposit that was not swept, using `scruple drivechain refund`.
    the proposal bond of 100000 grains to it. The bond is returned if the bundle
    is approved, and `--refund-key` was specified.
 3. Announce the output, as for deposits.
-4. Scruple miners vote for the bundle, and pay it at the end of the voting
-   period.
+4. Scruple miners vote for the bundle, and pay it once it has enough votes. It
+   has to be proposed again if it does not get them within its voting window.
 
 `pending-withdrawals` lists the withdrawals that were not paid yet.
 

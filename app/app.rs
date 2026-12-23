@@ -18,6 +18,7 @@ use thunder_orchard::{
     mainchain,
     miner::{self, Miner},
     node::{self, FatalErrorTx, Node},
+    pool,
     types::{
         Amount, DepositAddress, PendingWithdrawal, Txid, Withdrawal,
         wallet::ScrupleOutput,
@@ -71,6 +72,8 @@ pub struct Config {
     pub main_chain: mainchain::Config,
     pub mine: bool,
     pub miner: miner::Config,
+    /// Pool that mines our blocks
+    pub pool: Option<pool::Config>,
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network_magic_override:
@@ -79,7 +82,7 @@ pub struct Config {
     pub wallet_dir: PathBuf,
 }
 
-/// Stops the miner on drop
+/// Stops the miner, and the pool client, on drop
 struct StopMiner(Arc<AtomicBool>);
 
 impl Drop for StopMiner {
@@ -173,6 +176,14 @@ impl App {
                     let stop_miner = stop_miner.clone();
                     move || miner.run(mining, stop_miner)
                 })?;
+        if let Some(pool) = config.pool {
+            let () = pool::spawn(
+                node.chain().clone(),
+                wallet.clone(),
+                pool,
+                stop_miner.clone(),
+            )?;
+        }
         Ok(Self {
             node,
             wallet,
