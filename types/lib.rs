@@ -15,7 +15,8 @@ pub use error::{
 };
 pub mod hashes;
 pub use hashes::{
-    BlockHash, Hash, MainBlockHash, MerkleRoot, PendingWithdrawalId, Txid, hash,
+    BlockHash, Hash, HeaderHash, MainBlockHash, MerkleRoot,
+    PendingWithdrawalId, Txid, hash,
 };
 mod main_block;
 pub use main_block::{

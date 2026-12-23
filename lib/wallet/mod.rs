@@ -21,7 +21,7 @@ use tokio_stream::{StreamMap, wrappers::WatchStream};
 
 use crate::{
     chain::Chain,
-    db::{IncompatibleVersion, MIN_DB_VERSION},
+    db::{IncompatibleVersion, MIN_WALLET_DB_VERSION},
     state::BlockEffects,
     types::{
         Amount, AmountOverflowError, BlockHash, Body, DepositAddress,
@@ -214,7 +214,7 @@ impl Wallet {
         let mut rwtxn = env.write_txn()?;
         let version = DatabaseUnique::create(&env, &mut rwtxn, "version")?;
         match version.try_get(&rwtxn, &())? {
-            Some(version) if version < MIN_DB_VERSION => {
+            Some(version) if version < MIN_WALLET_DB_VERSION => {
                 return Err(IncompatibleVersion {
                     version,
                     db_path: env.path().to_path_buf(),

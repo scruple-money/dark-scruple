@@ -1,5 +1,17 @@
 //! A chain without proof of work or a scruple node, for tests
 
+use std::{
+    collections::HashMap,
+    io::{Read as _, Write as _},
+    net::{SocketAddr, TcpListener, TcpStream},
+    sync::Arc,
+};
+
+use parking_lot::Mutex;
+use scruple::types::{
+    Block as ScrupleBlock, BlockHeader, Transaction as ScrupleTransaction,
+};
+use serde_json::{Value, json};
 use temp_dir::TempDir;
 
 use crate::{
@@ -26,8 +38,125 @@ pub struct MainEvents {
     pub payouts: Vec<Payout>,
 }
 
-impl TestChain {
+/// Answers requests for scruple blocks. All of them are active.
+pub struct MockScruple {
+    addr: SocketAddr,
+    /// Blocks and their heights, by hash
+    blocks: Arc<Mutex<HashMap<String, (u64, ScrupleBlock)>>>,
+}
+
+impl MockScruple {
     pub fn new() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let blocks = Arc::new(Mutex::new(HashMap::new()));
+        let _handle = std::thread::spawn({
+            let blocks = blocks.clone();
+            move || {
+                for stream in listener.incoming() {
+                    Self::respond(stream.unwrap(), &blocks.lock());
+                }
+            }
+        });
+        Self { addr, blocks }
+    }
+
+    fn respond(
+        mut stream: TcpStream,
+        blocks: &HashMap<String, (u64, ScrupleBlock)>,
+    ) {
+        let mut request = Vec::new();
+        let request: Value = loop {
+            let mut buf = [0; 4096];
+            let len = stream.read(&mut buf).unwrap();
+            assert_ne!(len, 0);
+            request.extend_from_slice(&buf[..len]);
+            let request = String::from_utf8_lossy(&request);
+            if let Some((_, body)) = request.split_once("\r\n\r\n")
+                && let Ok(request) = serde_json::from_str(body)
+            {
+                break request;
+            }
+        };
+        let params = &request["params"];
+        let result = match request["method"].as_str().unwrap() {
+            "get_block" => blocks.get(params["hash"].as_str().unwrap()).map(
+                |(height, block)| {
+                    json!({
+                        "height": height,
+                        "raw_hex": const_hex::encode(block.to_bytes()),
+                    })
+                },
+            ),
+            "get_headers" => {
+                let height = params["from_height"].as_u64().unwrap();
+                let headers: Vec<_> = blocks
+                    .iter()
+                    .filter(|(_, (block_height, _))| *block_height == height)
+                    .map(|(hash, _)| json!({ "height": height, "hash": hash }))
+                    .collect();
+                Some(json!({ "headers": headers }))
+            }
+            method => panic!("unexpected request: {method}"),
+        };
+        let response = match result {
+            Some(result) => json!({ "ok": true, "result": result }),
+            None => json!({ "ok": false, "error": "block not found" }),
+        }
+        .to_string();
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}",
+            response.len(),
+        )
+        .unwrap();
+    }
+
+    /// Add a block after `parent`. Its timestamp is its height.
+    pub fn add_block(
+        &self,
+        parent: MainRef,
+        transactions: Vec<ScrupleTransaction>,
+    ) -> MainRef {
+        let height = parent.height + 1;
+        let mut block_transactions =
+            vec![ScrupleTransaction::new_coinbase(height, [1; 32], 1)];
+        block_transactions.extend(transactions);
+        let block = ScrupleBlock {
+            header: BlockHeader {
+                version: 1,
+                prev_hash: parent.hash.0,
+                merkle_root: ScrupleBlock::compute_merkle_root(
+                    &block_transactions,
+                ),
+                timestamp: height,
+                target_bits: 0,
+                nonce: 0,
+            },
+            transactions: block_transactions,
+        };
+        let hash = block.header.block_hash();
+        self.blocks
+            .lock()
+            .insert(const_hex::encode(hash), (height, block));
+        MainRef {
+            height,
+            hash: hash.into(),
+        }
+    }
+}
+
+impl TestChain {
+    /// Without a scruple node
+    pub fn new() -> Self {
+        Self::with_scruple_addr("127.0.0.1:1".to_owned())
+    }
+
+    pub fn with_scruple(scruple: &MockScruple) -> Self {
+        Self::with_scruple_addr(scruple.addr.to_string())
+    }
+
+    fn with_scruple_addr(rpc_addr: String) -> Self {
         let dir = TempDir::new().unwrap();
         let env = {
             let mut options =
@@ -37,8 +166,10 @@ impl TestChain {
             std::fs::create_dir(&path).unwrap();
             unsafe { sneed::Env::open(&options, &path) }.unwrap()
         };
+        std::fs::create_dir(dir.child("scruple")).unwrap();
+        std::fs::write(dir.child("scruple").join(".cookie"), "cookie").unwrap();
         let main_chain = MainChain::new(mainchain::Config {
-            rpc_addr: "127.0.0.1:1".to_owned(),
+            rpc_addr,
             data_dir: dir.child("scruple"),
             network: Network::Devnet,
             slot: 0,
@@ -112,28 +243,7 @@ impl TestChain {
         };
         let block = Block {
             header,
-            aux_proof: AuxProof(scruple::mergemine::AuxProof {
-                height: 0,
-                header: scruple::types::BlockHeader {
-                    version: 0,
-                    prev_hash: [0; 32],
-                    merkle_root: [0; 32],
-                    timestamp: 0,
-                    target_bits: 0,
-                    nonce: 0,
-                },
-                coinbase: scruple::types::Transaction {
-                    coinbase_height: None,
-                    inputs: Vec::new(),
-                    outputs: Vec::new(),
-                    auth: Vec::new(),
-                },
-                coinbase_branch: Vec::new(),
-                wtxid_root: [0; 32],
-                miner_pk: [0; 83],
-                aux_index: 0,
-                aux_branch: Vec::new(),
-            }),
+            aux_proof: dummy_aux_proof(),
             body,
         };
         crate::types::authorization::verify_block(&block)
@@ -141,14 +251,20 @@ impl TestChain {
         let mut rwtxn = env.write_txn().unwrap();
         self.chain.archive().put_block(&mut rwtxn, &block).unwrap();
         state
-            .connect_block(&mut rwtxn, &block.header, &block.body, &main_blocks)
+            .connect_block(
+                &mut rwtxn,
+                block.hash(),
+                &block.header,
+                &block.body,
+                &main_blocks,
+            )
             .map_err(invalid)?;
         self.chain
             .mempool()
             .connect_block(&mut rwtxn, &block.body)
             .unwrap();
         rwtxn.commit().unwrap();
-        Ok(block.header.hash())
+        Ok(block.hash())
     }
 
     /// Connect empty blocks
@@ -171,7 +287,7 @@ impl TestChain {
         let body = archive.get_body(&rwtxn, tip).unwrap();
         self.chain
             .state()
-            .disconnect_tip(&mut rwtxn, &header, &body)
+            .disconnect_tip(&mut rwtxn, tip, &header, &body)
             .unwrap();
         rwtxn.commit().unwrap();
     }
@@ -214,4 +330,30 @@ impl TestChain {
             ),
         }
     }
+}
+
+/// Does not prove any work
+pub fn dummy_aux_proof() -> AuxProof {
+    AuxProof(scruple::mergemine::AuxProof {
+        height: 0,
+        header: BlockHeader {
+            version: 0,
+            prev_hash: [0; 32],
+            merkle_root: [0; 32],
+            timestamp: 0,
+            target_bits: 0,
+            nonce: 0,
+        },
+        coinbase: ScrupleTransaction {
+            coinbase_height: None,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            auth: Vec::new(),
+        },
+        coinbase_branch: Vec::new(),
+        wtxid_root: [0; 32],
+        miner_pk: [0; 83],
+        aux_index: 0,
+        aux_branch: Vec::new(),
+    })
 }

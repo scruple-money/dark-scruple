@@ -146,7 +146,7 @@ impl ConnectionTask {
             let Some(last) = blocks.last() else {
                 return Ok(TaskOutput::Synced(true));
             };
-            synced = Some(last.header.hash());
+            synced = Some(last.hash());
             let chain = ctxt.chain.clone();
             let stored = spawn_blocking(move || {
                 let mut stored = false;

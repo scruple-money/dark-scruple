@@ -23,7 +23,7 @@ use thiserror::Error;
 use crate::{
     block_builder::{self, BlockBuilder, BlockTemplate},
     chain::{self, Chain},
-    types::{AuxProof, BlockHash},
+    types::{AuxProof, HeaderHash},
     util::ErrorChain,
     wallet::Wallet,
 };
@@ -118,6 +118,7 @@ struct PushResponse {
 #[derive(Clone, Debug, Deserialize)]
 struct Proof {
     id: u64,
+    /// The hash that we pushed, which is that of a header
     block_hash: String,
     aux_proof: String,
 }
@@ -129,7 +130,7 @@ struct Proofs {
 
 /// A block that was pushed to the pool
 struct PushedBlock {
-    hash: BlockHash,
+    hash: HeaderHash,
     template: Arc<BlockTemplate>,
     /// When it was last the block to mine
     last_current: Instant,
@@ -141,7 +142,12 @@ struct PushedBlocks(Vec<PushedBlock>);
 
 impl PushedBlocks {
     /// Add the current block, and forget old ones
-    fn push(&mut self, hash: BlockHash, template: BlockTemplate, now: Instant) {
+    fn push(
+        &mut self,
+        hash: HeaderHash,
+        template: BlockTemplate,
+        now: Instant,
+    ) {
         self.0.retain(|block| {
             block.hash != hash
                 && now.saturating_duration_since(block.last_current)
@@ -154,7 +160,7 @@ impl PushedBlocks {
         });
     }
 
-    fn get(&self, hash: BlockHash) -> Option<Arc<BlockTemplate>> {
+    fn get(&self, hash: HeaderHash) -> Option<Arc<BlockTemplate>> {
         self.0
             .iter()
             .find(|block| block.hash == hash)
@@ -317,7 +323,7 @@ impl Client {
     fn accept_proof(&self, proof: &Proof) -> Result<&'static str, Error> {
         const MAX_ATTEMPTS: u32 = 5;
         let hash = const_hex::decode_to_array(&proof.block_hash)
-            .map(BlockHash)
+            .map(HeaderHash)
             .map_err(|_| Error::InvalidProof)?;
         let aux_proof = const_hex::decode(&proof.aux_proof)
             .ok()
@@ -329,6 +335,7 @@ impl Client {
         let template =
             self.pushed.lock().get(hash).ok_or(Error::UnknownBlock)?;
         let block = template.as_ref().clone().into_block(aux_proof);
+        let block_hash = block.hash();
         let mut attempt = 1;
         let is_new = loop {
             let err = match self.chain.store_block(&block) {
@@ -351,7 +358,7 @@ impl Client {
             return Ok("already known");
         }
         tracing::info!(
-            block_hash = %hash,
+            %block_hash,
             height = block.header.height,
             transactions = block.body.transactions.len(),
             "the pool mined a block",
@@ -368,7 +375,7 @@ impl Client {
                 self.chain.env().read_txn().map_err(chain::Error::from)?;
             self.chain
                 .state()
-                .is_active(&rotxn, &block.header, hash)
+                .is_active(&rotxn, &block.header, block_hash)
                 .map_err(chain::Error::from)?
         };
         Ok(if is_active {
@@ -471,7 +478,7 @@ mod tests {
     use super::*;
     use crate::types::{Body, Header, MainRef, orchard};
 
-    fn template(height: u32) -> (BlockHash, BlockTemplate) {
+    fn template(height: u32) -> (HeaderHash, BlockTemplate) {
         let body = Body::default();
         let header = Header {
             height,

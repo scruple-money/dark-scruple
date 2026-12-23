@@ -38,10 +38,10 @@ use task::ConnectionTask;
 pub(in crate::net) use task::sync_permits;
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.20.0 replaced the whole blockchain.
+/// 0.21.0 changed block hashes, and with them the whole blockchain.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 20,
+    minor: 21,
     patch: 0,
 };
 

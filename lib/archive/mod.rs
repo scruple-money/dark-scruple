@@ -189,7 +189,7 @@ impl Archive {
             aux_proof,
             body,
         } = block;
-        let block_hash = header.hash();
+        let block_hash = block.hash();
         if self.contains(rwtxn, block_hash)? {
             return Ok(());
         }

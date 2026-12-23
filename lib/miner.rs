@@ -131,8 +131,8 @@ impl Miner {
 
     fn get_work(&mut self) -> Result<Work, Error> {
         let template = self.builder.build()?;
-        let block_hash = template.header.hash();
-        let leaves = vec![aux_leaf(self.chain.chain_id(), &block_hash.0)];
+        let header_hash = template.header.hash();
+        let leaves = vec![aux_leaf(self.chain.chain_id(), &header_hash.0)];
         let votes = if self.config.vote {
             vec![self.builder.vote()?]
         } else {
@@ -210,7 +210,7 @@ impl Miner {
         );
         let block = work.template.into_block(AuxProof(aux_proof));
         tracing::info!(
-            block_hash = %block.header.hash(),
+            block_hash = %block.hash(),
             height = block.header.height,
             transactions = block.body.transactions.len(),
             "mined block",

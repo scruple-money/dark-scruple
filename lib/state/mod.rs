@@ -498,11 +498,11 @@ impl State {
     pub fn connect_block(
         &self,
         rwtxn: &mut RwTxn,
+        block_hash: BlockHash,
         header: &Header,
         body: &Body,
         main_blocks: &[(MainBlockHash, MainBlock)],
     ) -> Result<(), Error> {
-        let block_hash = header.hash();
         let tip = self.try_get_tip(rwtxn)?;
         if tip.map(|(_, hash)| hash) != header.prev_side_hash {
             return Err(Error::NotTip(
@@ -534,10 +534,10 @@ impl State {
     pub fn disconnect_tip(
         &self,
         rwtxn: &mut RwTxn,
+        block_hash: BlockHash,
         header: &Header,
         body: &Body,
     ) -> Result<(), Error> {
-        let block_hash = header.hash();
         if self.try_get_tip(rwtxn)? != Some((header.height, block_hash)) {
             return Err(Error::NotTip(block_hash.0));
         }

@@ -16,7 +16,7 @@ use scruple::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::types::{AuxProof, BlockHash, Hash, Network};
+use crate::types::{AuxProof, Hash, HeaderHash, Network};
 
 pub const TARGET_BLOCK_TIME_SECS: u64 = 600;
 
@@ -120,7 +120,7 @@ pub enum VerifyPowError {
 pub fn verify_pow(
     verifier: &SharedVerifier,
     chain_id: &Hash,
-    block_hash: BlockHash,
+    header_hash: HeaderHash,
     bits: u32,
     aux_proof: &AuxProof,
     seed: Hash,
@@ -128,7 +128,7 @@ pub fn verify_pow(
     let AuxProof(aux_proof) = aux_proof;
     // Much cheaper than computing a RandomX hash
     let () = aux_proof
-        .verify_commitment(chain_id, &block_hash.0)
+        .verify_commitment(chain_id, &header_hash.0)
         .map_err(VerifyPowError::Commitment)?;
     let pow_hash = verifier
         .hash_header(seed, &aux_proof.header)

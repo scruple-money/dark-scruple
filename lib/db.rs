@@ -74,9 +74,18 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.20.0 replaced the whole blockchain.
+/// 0.21.0 changed block hashes, and with them the whole blockchain.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 20,
+    minor: 21,
     patch: 0,
 };
+
+/// Oldest version whose wallet DB can still be used. The wallet notices that
+/// the blockchain was replaced, and syncs again.
+pub const MIN_WALLET_DB_VERSION: crate::types::Version =
+    crate::types::Version {
+        major: 0,
+        minor: 20,
+        patch: 0,
+    };

@@ -5415,7 +5415,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_orchard"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -5458,7 +5458,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_orchard_app"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "borsh",
@@ -5496,7 +5496,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_orchard_app_cli"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -5517,7 +5517,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_orchard_app_rpc_api"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "const-hex",
@@ -5532,7 +5532,7 @@ dependencies = [
 
 [[package]]
 name = "thunder_orchard_types"
-version = "0.20.0"
+version = "0.21.0"
 dependencies = [
  "anyhow",
  "bech32",

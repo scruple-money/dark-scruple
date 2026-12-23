@@ -86,7 +86,10 @@ macro_rules! new_hash_wrapper {
     }
 }
 
+// Covers the proof of work, and therefore identifies a mined block
 new_hash_wrapper!(pub BlockHash);
+// Does not cover the proof of work: this is what miners commit to
+new_hash_wrapper!(pub HeaderHash);
 new_hash_wrapper!(pub MerkleRoot);
 new_hash_wrapper!(pub MainBlockHash);
 new_hash_wrapper!(pub PendingWithdrawalId);

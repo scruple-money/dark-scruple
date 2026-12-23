@@ -60,11 +60,7 @@ impl BlockExplorer {
                     .and_then(|rotxn| {
                         chain
                             .state()
-                            .is_active(
-                                &rotxn,
-                                &block.header,
-                                block.header.hash(),
-                            )
+                            .is_active(&rotxn, &block.header, block.hash())
                             .ok()
                     })
                     .unwrap_or(false)
@@ -72,15 +68,16 @@ impl BlockExplorer {
         if !is_current {
             self.block = get_block(app, self.height).ok().flatten();
         }
-        let Some(Block { header, body, .. }) = &self.block else {
+        let Some(block) = &self.block else {
             return;
         };
+        let Block { header, body, .. } = block;
         let prev_side_hash = header
             .prev_side_hash
             .map_or_else(|| "none".to_owned(), |hash| hash.to_string());
         let coinbase_value = body.coinbase.value().unwrap_or(Amount::ZERO);
         for (title, value) in [
-            ("Block hash", header.hash().to_string()),
+            ("Block hash", block.hash().to_string()),
             ("Prev side", prev_side_hash),
             ("Scruple block", header.main_ref.hash.to_string()),
             ("Scruple height", header.main_ref.height.to_string()),

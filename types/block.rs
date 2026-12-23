@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 
 use crate::{
     Amount,
-    hashes::{self, BlockHash, Hash, MainBlockHash, MerkleRoot},
+    hashes::{self, BlockHash, Hash, HeaderHash, MainBlockHash, MerkleRoot},
     orchard,
     transaction::Transaction,
 };
@@ -57,11 +57,25 @@ pub struct Header {
 }
 
 impl Header {
-    /// The block hash. This is what a scruple coinbase commits to, so it does
-    /// not cover the proof of work: a block mined twice is the same block.
-    pub fn hash(&self) -> BlockHash {
+    /// What a scruple coinbase commits to. It cannot cover the proof of work,
+    /// which does not exist yet, so it must not be used to refer to a block.
+    /// See [`Header::block_hash`].
+    pub fn hash(&self) -> HeaderHash {
         const DOMAIN: &[u8] = b"thunder-orchard-header-v1";
         hashes::hash(&(DOMAIN, self)).into()
+    }
+
+    /// The hash of the block that consists of this header and a proof of work.
+    ///
+    /// It covers the scruple header that was mined, so it is unknown until
+    /// then. A block refers to its parent by this hash, so mining it can only
+    /// start after the parent was mined. Otherwise, someone could prepare a
+    /// long chain, commit to all of its blocks at once, and have a single
+    /// proof of work count for each of them.
+    pub fn block_hash(&self, aux_proof: &AuxProof) -> BlockHash {
+        const DOMAIN: &[u8] = b"thunder-orchard-block-v1";
+        hashes::hash(&(DOMAIN, self.hash(), aux_proof.0.header.block_hash()))
+            .into()
     }
 }
 
@@ -204,4 +218,10 @@ pub struct Block {
     #[schema(value_type = String)]
     pub aux_proof: AuxProof,
     pub body: Body,
+}
+
+impl Block {
+    pub fn hash(&self) -> BlockHash {
+        self.header.block_hash(&self.aux_proof)
+    }
 }

@@ -31,6 +31,9 @@ use crate::{
     util::ErrorChain,
 };
 
+#[cfg(test)]
+mod tests;
+
 /// Consecutive blocks, oldest first
 type Branch = Vec<(BlockHash, Header)>;
 
@@ -45,6 +48,8 @@ pub enum Error {
         block_hash: BlockHash,
         source: Box<InvalidBlock>,
     },
+    #[error("cannot build a valid block")]
+    InvalidCandidate(#[source] Box<InvalidBlock>),
     #[error("block {0} is known to be invalid")]
     KnownInvalid(BlockHash),
     #[error(transparent)]
@@ -77,6 +82,7 @@ impl Error {
             | Self::ProofOfWork { .. } => true,
             Self::Archive(_)
             | Self::Db(_)
+            | Self::InvalidCandidate(_)
             | Self::MainChain(_)
             | Self::MemPool(_)
             | Self::MissingParent(_)
@@ -93,6 +99,7 @@ impl Error {
             | Self::MemPool(_)
             | Self::State(_) => true,
             Self::InvalidBlock { .. }
+            | Self::InvalidCandidate(_)
             | Self::KnownInvalid(_)
             | Self::MainChain(_)
             | Self::MissingParent(_)
@@ -296,7 +303,7 @@ impl Chain {
             aux_proof,
             body,
         } = block;
-        let block_hash = header.hash();
+        let block_hash = block.hash();
         let invalid = |source: InvalidBlock| Error::InvalidBlock {
             block_hash,
             source: Box::new(source),
@@ -351,7 +358,7 @@ impl Chain {
         let () = consensus::verify_pow(
             &self.pow_verifier,
             &self.chain_id,
-            block_hash,
+            header.hash(),
             header.bits,
             aux_proof,
             seed,
@@ -404,6 +411,9 @@ impl Chain {
 
     /// The scruple blocks after `parent_ref` (or else after scruple's genesis
     /// block), up to and including `main_ref`, which must be active.
+    ///
+    /// Whoever mined the parent may have made up `parent_ref`, so scruple must
+    /// not be asked for it before knowing that it is active.
     fn get_main_blocks(
         &self,
         parent_ref: Option<MainRef>,
@@ -412,6 +422,18 @@ impl Chain {
         let start_height = parent_ref.map_or(0, |parent_ref| parent_ref.height);
         if main_ref.height < start_height {
             return Ok(Err(InvalidBlock::MainRef));
+        }
+        if let Some(parent_ref) = parent_ref
+            && parent_ref != main_ref
+            && !self.main_chain.is_active(parent_ref)?
+        {
+            // Scruple may have switched to another chain in the meantime, in
+            // which case this says nothing about the block
+            return if self.main_chain.is_active(main_ref)? {
+                Ok(Err(InvalidBlock::MainRef))
+            } else {
+                Err(mainchain::Error::NotActive(main_ref.hash).into())
+            };
         }
         let mut main_blocks = Vec::new();
         let mut cursor = main_ref.hash;
@@ -517,7 +539,8 @@ impl Chain {
     ) -> Result<Body, Error> {
         let header = self.archive.get_header(rwtxn, block_hash)?;
         let body = self.archive.get_body(rwtxn, block_hash)?;
-        self.state.disconnect_tip(rwtxn, &header, &body)?;
+        self.state
+            .disconnect_tip(rwtxn, block_hash, &header, &body)?;
         tracing::info!(%block_hash, height = header.height, "disconnected");
         Ok(body)
     }
@@ -573,7 +596,7 @@ impl Chain {
             if new_tip == tip {
                 return Ok(tip != initial_tip);
             }
-            let (fork, branch, mut parent_ref) = {
+            let (fork, branch, fork_ref) = {
                 let rotxn = self.env.read_txn()?;
                 let (fork, branch) =
                     self.get_inactive_branch(&rotxn, new_tip)?;
@@ -584,10 +607,20 @@ impl Chain {
                 (fork, branch, fork_ref)
             };
             // Ask scruple for everything that is needed before starting to
-            // change the state
+            // change the state.
+            //
+            // Start with the last block, which refers to an active scruple
+            // block. A valid block's parent does as well, so scruple is never
+            // asked for a block that it does not have. That would fail without
+            // telling which block is invalid, and again on every attempt.
+            let parent_refs: Vec<_> = std::iter::once(fork_ref)
+                .chain(branch.iter().map(|(_, header)| Some(header.main_ref)))
+                .collect();
             let mut invalid = None;
             let mut connect = Vec::with_capacity(branch.len());
-            for (block_hash, header) in branch {
+            for ((block_hash, header), parent_ref) in
+                branch.into_iter().zip(parent_refs).rev()
+            {
                 let main_ref = header.main_ref;
                 let main_block = self.get_main_block(main_ref.hash)?;
                 let main_blocks = self.get_main_blocks(parent_ref, main_ref)?;
@@ -607,8 +640,8 @@ impl Chain {
                         break;
                     }
                 }
-                parent_ref = Some(main_ref);
             }
+            connect.reverse();
             if invalid.is_none() {
                 invalid = self.reorg(fork, connect)?;
             }
@@ -643,6 +676,7 @@ impl Chain {
             let body = self.archive.get_body(&rwtxn, *block_hash)?;
             match self.state.connect_block(
                 &mut rwtxn,
+                *block_hash,
                 header,
                 &body,
                 main_blocks,
@@ -837,13 +871,10 @@ impl Chain {
             orchard_root: crate::types::orchard::Anchor::empty_tree(),
         };
         let invalid =
-            |header: &Header, source: InvalidBlock| Error::InvalidBlock {
-                block_hash: header.hash(),
-                source: Box::new(source),
-            };
+            |source: InvalidBlock| Error::InvalidCandidate(Box::new(source));
         let main_blocks = self
             .get_main_blocks(parent_ref, main_ref)?
-            .map_err(|err| invalid(&header, err))?;
+            .map_err(invalid)?;
         let rwtxn = self.env.write_txn()?;
         if self.state.try_get_tip(&rwtxn)?.map(|(_, tip)| tip) != prev_side_hash
         {
@@ -856,7 +887,7 @@ impl Chain {
             .state
             .compute_orchard_root(rwtxn, height, body, &main_blocks)
             .map_err(|err| match err {
-                state::Error::InvalidBlock(err) => invalid(&header, err),
+                state::Error::InvalidBlock(err) => invalid(err),
                 err => err.into(),
             })?;
         Ok(header)

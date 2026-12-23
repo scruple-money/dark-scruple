@@ -196,6 +196,7 @@ impl MainChain {
         let mut deposits = Vec::new();
         let mut payouts = Vec::new();
         for tx in block.transactions.iter().skip(1) {
+            let mut spends_state = false;
             for auth in &tx.auth {
                 let Some(output) = auth_tagged_key(auth) else {
                     continue;
@@ -229,21 +230,23 @@ impl MainChain {
                             }
                         }
                     }
-                    [TaggedKey::State { .. }] => {
-                        payouts = tx
-                            .outputs
-                            .iter()
-                            .map(|output| Payout {
-                                receiver: ScrupleAddress {
-                                    version: output.addr_version,
-                                    hash: output.addr_hash,
-                                },
-                                value: Amount::from_grains(output.amount),
-                            })
-                            .collect();
-                    }
+                    [TaggedKey::State { .. }] => spends_state = true,
                     _ => (),
                 }
+            }
+            // The key that spends the treasury is public, so anyone can create
+            // a transaction that looks like the treasury's, in the same block.
+            // It must not hide the payouts of the real one. Its own outputs do
+            // no harm, since they really pay the receivers. Count them once,
+            // no matter how many such outputs the transaction spends.
+            if spends_state {
+                payouts.extend(tx.outputs.iter().map(|output| Payout {
+                    receiver: ScrupleAddress {
+                        version: output.addr_version,
+                        hash: output.addr_hash,
+                    },
+                    value: Amount::from_grains(output.amount),
+                }));
             }
         }
         // The spent outputs were looked up by height, so the result is only
@@ -285,5 +288,66 @@ impl MainChain {
 
     pub fn format_address(&self, address: &ScrupleAddress) -> String {
         address.format_for_network(self.network().into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use scruple::{
+        crypto::sign_message,
+        drivechain::{TaggedKey, treasury_key},
+        types::{OutPoint, Output, Transaction, TxAuth},
+    };
+
+    use super::*;
+    use crate::test_util::{MockScruple, TestChain};
+
+    /// A transaction that spends `1-of-2 {K, DC_S}` outputs, as the treasury
+    /// transaction does
+    fn state_tx(states: &[u8], receiver: u8, amount: u64) -> Transaction {
+        let (treasury_pk, treasury_sk) = treasury_key();
+        let auth = states.iter().map(|state| {
+            let state = TaggedKey::State {
+                state_hash: [*state; 32],
+            };
+            let mut pubkeys = vec![*treasury_pk, state.to_key()];
+            pubkeys.sort();
+            let signer = pubkeys.iter().position(|key| key == treasury_pk);
+            let sig = sign_message(treasury_sk, &[0; 32]).unwrap();
+            TxAuth::multisig(1, pubkeys, vec![(signer.unwrap() as u8, sig)])
+        });
+        Transaction {
+            coinbase_height: None,
+            inputs: vec![OutPoint {
+                height: 0,
+                tx_index: 0,
+                out_index: 0,
+            }],
+            outputs: vec![Output::new(1, [receiver; 32], amount)],
+            auth: auth.collect(),
+        }
+    }
+
+    /// Anyone can create a transaction that looks like the treasury's. If it
+    /// hid the payouts of the real one, then the withdrawals would stay
+    /// pending, and be paid again.
+    #[test]
+    fn fake_treasury_tx_does_not_hide_payouts() {
+        let scruple = MockScruple::new();
+        let test = TestChain::with_scruple(&scruple);
+        let real = state_tx(&[1], 5, 50_000);
+        let fake = state_tx(&[2, 3], 6, 7_000);
+        let main_ref = scruple.add_block(MainRef::default(), vec![real, fake]);
+        let main_block =
+            test.chain.main_chain().main_block(main_ref.hash).unwrap();
+        let payout = |receiver, value| Payout {
+            receiver: ScrupleAddress {
+                version: 1,
+                hash: [receiver; 32],
+            },
+            value: Amount::from_grains(value),
+        };
+        // The outputs of the fake one are real payments, but only once each
+        assert_eq!(main_block.payouts, [payout(5, 50_000), payout(6, 7_000)]);
     }
 }
