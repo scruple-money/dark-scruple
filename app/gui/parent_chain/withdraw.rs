@@ -1,8 +1,8 @@
-use eframe::egui::{self, Button};
-use thunder_orchard::types::{
+use dark_scruple::types::{
     Amount, PendingWithdrawal, ScrupleAddress, Withdrawal,
     wallet::ScrupleOutput,
 };
+use eframe::egui::{self, Button};
 
 use super::deposit::OutputView;
 use crate::{

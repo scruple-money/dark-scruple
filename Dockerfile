@@ -27,21 +27,21 @@ FROM debian:bookworm-slim
 # Run as a non-root user so a compromised container cannot write host-mapped
 # paths as root, and so wallet / cookie files created at runtime are not owned
 # by uid 0.
-RUN groupadd --system --gid 1000 thunder_orchard \
-    && useradd --system --uid 1000 --gid thunder_orchard --home-dir /var/lib/thunder_orchard \
-       --shell /usr/sbin/nologin thunder_orchard \
-    && mkdir -p /var/lib/thunder_orchard \
-    && chown -R thunder_orchard:thunder_orchard /var/lib/thunder_orchard
+RUN groupadd --system --gid 1000 dark_scruple \
+    && useradd --system --uid 1000 --gid dark_scruple --home-dir /var/lib/dark_scruple \
+       --shell /usr/sbin/nologin dark_scruple \
+    && mkdir -p /var/lib/dark_scruple \
+    && chown -R dark_scruple:dark_scruple /var/lib/dark_scruple
 
-COPY --from=builder /workspace/target/release/thunder_orchard_app /bin/thunder_orchard_app
-COPY --from=builder /workspace/target/release/thunder_orchard_app_cli /bin/thunder_orchard_app_cli
+COPY --from=builder /workspace/target/release/dark_scruple_app /bin/dark_scruple_app
+COPY --from=builder /workspace/target/release/dark_scruple_app_cli /bin/dark_scruple_app_cli
 
 # Verify we placed the binary in the right place,
 # and that it's executable.
-RUN thunder_orchard_app --help
+RUN dark_scruple_app --help
 
-USER thunder_orchard
-WORKDIR /var/lib/thunder_orchard
-ENV HOME=/var/lib/thunder_orchard
+USER dark_scruple
+WORKDIR /var/lib/dark_scruple
+ENV HOME=/var/lib/dark_scruple
 
-ENTRYPOINT ["thunder_orchard_app"]
+ENTRYPOINT ["dark_scruple_app"]

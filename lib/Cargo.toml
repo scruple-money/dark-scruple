@@ -1,5 +1,5 @@
 [package]
-name = "thunder_orchard"
+name = "dark_scruple"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -31,7 +31,7 @@ serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
 sneed = { workspace = true, features = ["observe"] }
 thiserror = { workspace = true }
-thunder_orchard_types = { path = "../types", features = ["heed", "shardtree"] }
+dark_scruple_types = { path = "../types", features = ["heed", "shardtree"] }
 tiny-bip39 = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["sync"] }
@@ -48,11 +48,11 @@ bytemuck = { workspace = true }
 temp-dir = { workspace = true }
 
 [features]
-clap = ["thunder_orchard_types/clap"]
+clap = ["dark_scruple_types/clap"]
 
 [lints]
 workspace = true
 
 [lib]
-name = "thunder_orchard"
+name = "dark_scruple"
 path = "lib.rs"

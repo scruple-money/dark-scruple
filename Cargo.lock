@@ -984,6 +984,163 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
+name = "dark_scruple"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "bincode",
+ "blake3",
+ "borsh",
+ "bytemuck",
+ "const-hex",
+ "dark_scruple_types",
+ "error-fatality",
+ "fallible-iterator",
+ "futures",
+ "hashlink",
+ "heed",
+ "hickory-resolver",
+ "incrementalmerkletree",
+ "nonempty",
+ "orchard",
+ "parking_lot",
+ "quinn",
+ "rand 0.10.1",
+ "rcgen",
+ "rustls",
+ "scruple",
+ "semver",
+ "serde",
+ "serde_json",
+ "sneed",
+ "temp-dir",
+ "thiserror 2.0.19",
+ "tiny-bip39",
+ "tokio",
+ "tokio-stream",
+ "tokio-util",
+ "tracing",
+ "transitive",
+ "ureq",
+ "url",
+ "zip32",
+]
+
+[[package]]
+name = "dark_scruple_app"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "borsh",
+ "clap",
+ "const-hex",
+ "dark_scruple",
+ "dark_scruple_app_cli",
+ "dark_scruple_app_rpc_api",
+ "dirs",
+ "eframe",
+ "futures",
+ "http",
+ "jsonrpsee",
+ "mimalloc",
+ "parking_lot",
+ "poll-promise",
+ "rand 0.10.1",
+ "scruple",
+ "serde",
+ "serde_json",
+ "shlex",
+ "strum",
+ "thiserror 2.0.19",
+ "tiny-bip39",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "dark_scruple_app_cli"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "dark_scruple_app_rpc_api",
+ "dark_scruple_types",
+ "http",
+ "jsonrpsee",
+ "serde",
+ "serde_json",
+ "serde_path_to_error",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+ "url",
+ "utoipa",
+ "uuid",
+]
+
+[[package]]
+name = "dark_scruple_app_rpc_api"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "const-hex",
+ "dark_scruple_types",
+ "jsonrpsee",
+ "l2l-openapi",
+ "serde",
+ "serde_json",
+ "typewit",
+ "utoipa",
+]
+
+[[package]]
+name = "dark_scruple_types"
+version = "0.22.0"
+dependencies = [
+ "anyhow",
+ "bech32",
+ "blake3",
+ "borsh",
+ "bytemuck",
+ "clap",
+ "const-hex",
+ "educe 0.8.2",
+ "error-fatality",
+ "errors",
+ "fallible-iterator",
+ "halo2_proofs",
+ "heed",
+ "incrementalmerkletree",
+ "nonempty",
+ "orchard",
+ "parking_lot",
+ "rand 0.10.1",
+ "rayon",
+ "reddsa",
+ "scruple",
+ "semver",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "shardtree",
+ "sneed",
+ "strum",
+ "thiserror 2.0.19",
+ "tracing",
+ "transitive",
+ "url",
+ "utoipa",
+ "zcash_note_encryption",
+]
+
+[[package]]
 name = "darling"
 version = "0.23.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5411,163 +5568,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
-]
-
-[[package]]
-name = "thunder_orchard"
-version = "0.21.0"
-dependencies = [
- "anyhow",
- "bincode",
- "blake3",
- "borsh",
- "bytemuck",
- "const-hex",
- "error-fatality",
- "fallible-iterator",
- "futures",
- "hashlink",
- "heed",
- "hickory-resolver",
- "incrementalmerkletree",
- "nonempty",
- "orchard",
- "parking_lot",
- "quinn",
- "rand 0.10.1",
- "rcgen",
- "rustls",
- "scruple",
- "semver",
- "serde",
- "serde_json",
- "sneed",
- "temp-dir",
- "thiserror 2.0.19",
- "thunder_orchard_types",
- "tiny-bip39",
- "tokio",
- "tokio-stream",
- "tokio-util",
- "tracing",
- "transitive",
- "ureq",
- "url",
- "zip32",
-]
-
-[[package]]
-name = "thunder_orchard_app"
-version = "0.21.0"
-dependencies = [
- "anyhow",
- "borsh",
- "clap",
- "const-hex",
- "dirs",
- "eframe",
- "futures",
- "http",
- "jsonrpsee",
- "mimalloc",
- "parking_lot",
- "poll-promise",
- "rand 0.10.1",
- "scruple",
- "serde",
- "serde_json",
- "shlex",
- "strum",
- "thiserror 2.0.19",
- "thunder_orchard",
- "thunder_orchard_app_cli",
- "thunder_orchard_app_rpc_api",
- "tiny-bip39",
- "tokio",
- "tower",
- "tower-http",
- "tracing",
- "tracing-appender",
- "tracing-subscriber",
- "url",
- "utoipa",
- "uuid",
-]
-
-[[package]]
-name = "thunder_orchard_app_cli"
-version = "0.21.0"
-dependencies = [
- "anyhow",
- "clap",
- "http",
- "jsonrpsee",
- "serde",
- "serde_json",
- "serde_path_to_error",
- "thunder_orchard_app_rpc_api",
- "thunder_orchard_types",
- "tokio",
- "tracing",
- "tracing-subscriber",
- "url",
- "utoipa",
- "uuid",
-]
-
-[[package]]
-name = "thunder_orchard_app_rpc_api"
-version = "0.21.0"
-dependencies = [
- "anyhow",
- "const-hex",
- "jsonrpsee",
- "l2l-openapi",
- "serde",
- "serde_json",
- "thunder_orchard_types",
- "typewit",
- "utoipa",
-]
-
-[[package]]
-name = "thunder_orchard_types"
-version = "0.21.0"
-dependencies = [
- "anyhow",
- "bech32",
- "blake3",
- "borsh",
- "bytemuck",
- "clap",
- "const-hex",
- "educe 0.8.2",
- "error-fatality",
- "errors",
- "fallible-iterator",
- "halo2_proofs",
- "heed",
- "incrementalmerkletree",
- "nonempty",
- "orchard",
- "parking_lot",
- "rand 0.10.1",
- "rayon",
- "reddsa",
- "scruple",
- "semver",
- "serde",
- "serde_json",
- "serde_with",
- "shardtree",
- "sneed",
- "strum",
- "thiserror 2.0.19",
- "tracing",
- "transitive",
- "url",
- "utoipa",
- "zcash_note_encryption",
 ]
 
 [[package]]

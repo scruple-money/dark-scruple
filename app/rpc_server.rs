@@ -1,11 +1,6 @@
 use std::net::SocketAddr;
 
-use jsonrpsee::{
-    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
-    server::Server,
-    types::ErrorObject,
-};
-use thunder_orchard::{
+use dark_scruple::{
     chain,
     types::{
         Amount, Block, BlockHash, DepositAddress, MainBlockHash,
@@ -16,8 +11,11 @@ use thunder_orchard::{
     },
     wallet::{self, MEMO_SIZE, Payment},
 };
-use thunder_orchard_app_rpc_api::{
-    self as rpc_api, typewit::const_marker::Bool,
+use dark_scruple_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
+use jsonrpsee::{
+    core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
+    server::Server,
+    types::ErrorObject,
 };
 use tower_http::{
     cors::CorsLayer,
@@ -129,7 +127,7 @@ impl<const ENABLE_PRIVATE_API: bool> RpcServerImpl<ENABLE_PRIVATE_API> {
 #[async_trait]
 impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
     async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()> {
-        let resolved_addr = thunder_orchard::net::resolve_peer_address(
+        let resolved_addr = dark_scruple::net::resolve_peer_address(
             self.app.node.dns_resolver(),
             addr,
         )

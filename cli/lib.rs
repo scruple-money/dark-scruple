@@ -4,12 +4,12 @@ use clap::{Parser, Subcommand};
 use http::HeaderMap;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
 
-use thunder_orchard_app_rpc_api::{
+use dark_scruple_app_rpc_api::{
     node::{PrivateRpcClient as _, RpcClient as _, get_block::RpcClient as _},
     typewit::const_marker::Bool,
     wallet::RpcClient as _,
 };
-use thunder_orchard_types::{
+use dark_scruple_types::{
     BlockHash, DepositAddress, ScrupleAddress, ShieldedAddress, Transaction,
     Txid, net::PeerAddress,
 };
@@ -298,13 +298,12 @@ where
         Command::OpenApiSchema => {
             use utoipa::OpenApi as _;
             let mut schema =
-                thunder_orchard_app_rpc_api::open_api::RpcDoc::openapi();
+                dark_scruple_app_rpc_api::open_api::RpcDoc::openapi();
             schema.merge(
-                thunder_orchard_app_rpc_api::node::PrivateRpcDoc::openapi(),
+                dark_scruple_app_rpc_api::node::PrivateRpcDoc::openapi(),
             );
-            schema.merge(thunder_orchard_app_rpc_api::node::RpcDoc::openapi());
-            schema
-                .merge(thunder_orchard_app_rpc_api::wallet::RpcDoc::openapi());
+            schema.merge(dark_scruple_app_rpc_api::node::RpcDoc::openapi());
+            schema.merge(dark_scruple_app_rpc_api::wallet::RpcDoc::openapi());
             schema.to_pretty_json()?
         }
         Command::PendingWithdrawals => {

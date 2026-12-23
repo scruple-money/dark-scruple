@@ -1,6 +1,6 @@
 # Integration test
 
-`devnet.py` runs a real scruple devnet node and several thunder-orchard nodes.
+`devnet.py` runs a real scruple devnet node and several dark-scruple nodes.
 It needs Python 3 and a [scruple](https://github.com/scruple-money/scruple)
 binary, and takes a minute or two.
 

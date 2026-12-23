@@ -1,5 +1,5 @@
 [package]
-name = "thunder_orchard_app_cli"
+name = "dark_scruple_app_cli"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -14,8 +14,8 @@ jsonrpsee = { workspace = true, features = ["http-client"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
-thunder_orchard_app_rpc_api = { path = "../rpc-api" }
-thunder_orchard_types = { path = "../types" }
+dark_scruple_app_rpc_api = { path = "../rpc-api" }
+dark_scruple_types = { path = "../types" }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
@@ -27,9 +27,9 @@ uuid = { workspace = true, features = ["v4"] }
 workspace = true
 
 [lib]
-name = "thunder_orchard_app_cli_lib"
+name = "dark_scruple_app_cli_lib"
 path = "lib.rs"
 
 [[bin]]
-name = "thunder_orchard_app_cli"
+name = "dark_scruple_app_cli"
 path = "main.rs"

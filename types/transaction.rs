@@ -71,7 +71,7 @@ where
     /// Hash of everything except proofs and signatures.
     /// This is also the message that the bundle's signatures sign.
     pub fn txid(&self) -> Txid {
-        const DOMAIN: &[u8] = b"thunder-orchard-tx-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-tx-v1";
         let Self {
             orchard_bundle,
             withdrawal,
@@ -105,7 +105,7 @@ where
 impl Transaction {
     /// Hash of the whole transaction, including proofs and signatures.
     pub fn compute_authorized_hash(&self) -> Hash {
-        const DOMAIN: &[u8] = b"thunder-orchard-wtx-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-wtx-v1";
         hashes::hash(&(DOMAIN, self))
     }
 

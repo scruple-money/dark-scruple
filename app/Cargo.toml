@@ -1,5 +1,5 @@
 [package]
-name = "thunder_orchard_app"
+name = "dark_scruple_app"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -25,9 +25,9 @@ serde_json = { workspace = true }
 shlex = { workspace = true }
 strum = { workspace = true }
 thiserror = { workspace = true }
-thunder_orchard = { path = "../lib", features = ["clap"] }
-thunder_orchard_app_cli = { path = "../cli" }
-thunder_orchard_app_rpc_api = { path = "../rpc-api" }
+dark_scruple = { path = "../lib", features = ["clap"] }
+dark_scruple_app_cli = { path = "../cli" }
+dark_scruple_app_rpc_api = { path = "../rpc-api" }
 tiny-bip39 = { workspace = true }
 tower = { workspace = true }
 tower-http = { workspace = true, features = ["cors", "request-id", "trace"] }
@@ -50,5 +50,5 @@ features = ["macros", "rt-multi-thread", "signal"]
 workspace = true
 
 [[bin]]
-name = "thunder_orchard_app"
+name = "dark_scruple_app"
 path = "main.rs"

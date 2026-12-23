@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test against a real scruple devnet node.
 
-Runs a scruple node and thunder-orchard nodes, with merge-mining.
+Runs a scruple node and dark-scruple nodes, with merge-mining.
 
 Usage: devnet.py [chain|pool]
 
@@ -16,8 +16,8 @@ The two are independent, and can run at the same time.
 
 Environment variables:
   SCRUPLE              scruple binary (default: `scruple` in PATH)
-  THUNDER_ORCHARD_APP  default: target/release/thunder_orchard_app
-  THUNDER_ORCHARD_CLI  default: target/release/thunder_orchard_app_cli
+  DARK_SCRUPLE_APP  default: target/release/dark_scruple_app
+  DARK_SCRUPLE_CLI  default: target/release/dark_scruple_app_cli
   SCRUPLE_POOL         scruple-pool binary, only for `pool`
   KEEP_DIR             keep the data and logs in this directory
 """
@@ -36,10 +36,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SCRUPLE = os.environ.get("SCRUPLE", "scruple")
 APP = os.environ.get(
-    "THUNDER_ORCHARD_APP", ROOT / "target/release/thunder_orchard_app"
+    "DARK_SCRUPLE_APP", ROOT / "target/release/dark_scruple_app"
 )
 CLI = os.environ.get(
-    "THUNDER_ORCHARD_CLI", ROOT / "target/release/thunder_orchard_app_cli"
+    "DARK_SCRUPLE_CLI", ROOT / "target/release/dark_scruple_app_cli"
 )
 SCRUPLE_POOL = os.environ.get("SCRUPLE_POOL")
 SLOT = 1
@@ -516,7 +516,7 @@ def main():
     if name not in tests or len(sys.argv) > 2:
         sys.exit("usage: devnet.py [chain|pool]")
     keep = os.environ.get("KEEP_DIR")
-    dir = Path(keep or tempfile.mkdtemp(prefix="thunder-orchard-devnet-"))
+    dir = Path(keep or tempfile.mkdtemp(prefix="dark-scruple-devnet-"))
     dir.mkdir(parents=True, exist_ok=True)
     try:
         tests[name](dir)

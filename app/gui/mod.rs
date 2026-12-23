@@ -1,8 +1,8 @@
 use std::task::Poll;
 
+use dark_scruple::{types::Amount, util::Watchable, wallet::Wallet};
 use eframe::egui;
 use strum::{EnumIter, IntoEnumIterator};
-use thunder_orchard::{types::Amount, util::Watchable, wallet::Wallet};
 use util::show_amount;
 
 use crate::{app::App, line_buffer::LineBuffer, util::PromiseStream};

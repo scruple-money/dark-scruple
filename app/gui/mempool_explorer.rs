@@ -1,5 +1,5 @@
+use dark_scruple::types::{Amount, Transaction, Txid};
 use eframe::egui;
-use thunder_orchard::types::{Amount, Transaction, Txid};
 
 use crate::app::App;
 

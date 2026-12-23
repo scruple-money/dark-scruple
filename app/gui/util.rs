@@ -1,8 +1,8 @@
 use std::borrow::Borrow;
 
+use dark_scruple::types::{Amount, TICKER};
 use eframe::egui::{self, InnerResponse, Response, Ui};
 use poll_promise::Promise;
-use thunder_orchard::types::{Amount, TICKER};
 
 use crate::app::App;
 

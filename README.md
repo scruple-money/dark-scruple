@@ -1,8 +1,8 @@
-# Thunder-Orchard
+# Dark Scruple
 
-A fully shielded sidechain of [scruple](https://github.com/scruple-money/scruple).
-It is merge-mined with scruple, and pegged to it through one of scruple's
-drivechain slots.
+Dark Scruple is a fully shielded sidechain of
+[scruple](https://github.com/scruple-money/scruple). It is merge-mined with
+scruple, and pegged to it through one of scruple's drivechain slots.
 
 * All coins are [Orchard](https://zcash.github.io/orchard/) notes. There are no
   transparent outputs or addresses.
@@ -34,13 +34,13 @@ RPC address can be set by `--scruple-datadir` and `--scruple-rpc-addr`.
 ```bash
 # Runs the user interface. Includes an embedded
 # version of the JSON-RPC server.
-$ cargo run --release --bin thunder_orchard_app
+$ cargo run --release --bin dark_scruple_app
 
 # Starts only the RPC-API server
-$ cargo run --release --bin thunder_orchard_app -- --headless
+$ cargo run --release --bin dark_scruple_app -- --headless
 
 # Runs the CLI, for interacting with the JSON-RPC server
-$ cargo run --release --bin thunder_orchard_app_cli
+$ cargo run --release --bin dark_scruple_app_cli
 ```
 
 `--slot` selects the drivechain slot, and `--network` the network. All nodes of
@@ -61,8 +61,8 @@ for our withdrawals. The operator of the pool provides the token of our
 drivechain slot.
 
 ```bash
-$ export THUNDER_ORCHARD_POOL_TOKEN=<TOKEN>
-$ cargo run --release --bin thunder_orchard_app -- --pool http://pool.example:8334
+$ export DARK_SCRUPLE_POOL_TOKEN=<TOKEN>
+$ cargo run --release --bin dark_scruple_app -- --pool http://pool.example:8334
 ```
 
 The node sends only the hash of the next block and its vote to the pool, using

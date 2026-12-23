@@ -221,8 +221,8 @@ impl Deposit {
     /// `None` if the destination is not a valid address. Such a deposit
     /// cannot be credited to anyone.
     pub fn note(&self, main_block: MainBlockHash, index: u32) -> Option<Note> {
-        const RHO_DOMAIN: &[u8] = b"thunder-orchard-deposit-rho-v1";
-        const RSEED_DOMAIN: &[u8] = b"thunder-orchard-deposit-rseed-v1";
+        const RHO_DOMAIN: &[u8] = b"dark-scruple-deposit-rho-v1";
+        const RSEED_DOMAIN: &[u8] = b"dark-scruple-deposit-rseed-v1";
         let recipient = self.address.shielded_address()?;
         let rho = {
             let mut bytes = hash(&(RHO_DOMAIN, main_block, index));

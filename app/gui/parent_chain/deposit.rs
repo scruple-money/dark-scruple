@@ -1,5 +1,5 @@
+use dark_scruple::types::wallet::ScrupleOutput;
 use eframe::egui::{self, Button};
-use thunder_orchard::types::wallet::ScrupleOutput;
 
 use crate::{
     app::App,

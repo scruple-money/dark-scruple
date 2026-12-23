@@ -8,11 +8,7 @@ use std::{
     },
 };
 
-use futures::StreamExt as _;
-use parking_lot::Mutex;
-use serde_json::{Value, json};
-use thiserror::Error;
-use thunder_orchard::{
+use dark_scruple::{
     bundle,
     chain::{self, SubmitTransactionError},
     mainchain,
@@ -25,6 +21,10 @@ use thunder_orchard::{
     },
     wallet::{self, Payment, Wallet},
 };
+use futures::StreamExt as _;
+use parking_lot::Mutex;
+use serde_json::{Value, json};
+use thiserror::Error;
 use tokio::task::JoinHandle;
 
 #[derive(Debug, Error)]
@@ -67,7 +67,7 @@ impl From<wallet::Error> for Error {
 
 #[derive(Debug)]
 pub struct Config {
-    pub add_peers: HashSet<thunder_orchard::types::net::PeerAddress>,
+    pub add_peers: HashSet<dark_scruple::types::net::PeerAddress>,
     pub datadir: PathBuf,
     pub main_chain: mainchain::Config,
     pub mine: bool,
@@ -77,7 +77,7 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network_magic_override:
-        Option<thunder_orchard::net::peer_message::MagicBytes>,
+        Option<dark_scruple::net::peer_message::MagicBytes>,
     pub server_names: HashSet<String>,
     pub wallet_dir: PathBuf,
 }
@@ -297,7 +297,7 @@ impl App {
             .receivers()
             .iter()
             .map(|output| {
-                let address = thunder_orchard::types::ScrupleAddress {
+                let address = dark_scruple::types::ScrupleAddress {
                     version: output.addr_version,
                     hash: output.addr_hash,
                 };

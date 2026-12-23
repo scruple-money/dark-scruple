@@ -1,7 +1,7 @@
-//! Mostly a wrapper around [`thunder_orchard_types`]
+//! Mostly a wrapper around [`dark_scruple_types`]
 use std::sync::LazyLock;
 
-pub use thunder_orchard_types::*;
+pub use dark_scruple_types::*;
 
 // Do not make this public outside of this crate, as it could break semver
 pub(crate) static VERSION: LazyLock<Version> = LazyLock::new(|| {

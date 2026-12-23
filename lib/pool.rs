@@ -31,7 +31,7 @@ use crate::{
 const PROTOCOL: &str = "scruple-mm-hook-v1";
 
 /// Shown by the pool
-const NAME: &str = "thunder-orchard";
+const NAME: &str = "dark-scruple";
 
 /// How often to look for changes
 const POLL_INTERVAL: Duration = Duration::from_secs(1);

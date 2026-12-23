@@ -1,9 +1,9 @@
-use eframe::egui;
-use thunder_orchard::{
+use dark_scruple::{
     archive,
     consensus::MAX_BODY_SIZE,
     types::{Amount, Block},
 };
+use eframe::egui;
 
 use crate::app::App;
 

@@ -69,7 +69,7 @@ impl std::fmt::Display for Work {
 /// Identifies this chain in a merge-mining commitment.
 /// Chains on different networks or slots must not share work.
 pub fn chain_id(network: Network, slot: u8) -> Hash {
-    const DOMAIN: &str = "thunder-orchard-chain-id-v1";
+    const DOMAIN: &str = "dark-scruple-chain-id-v1";
     let network: &[u8] = match network {
         Network::Devnet => b"devnet",
         Network::Mainnet => b"mainnet",

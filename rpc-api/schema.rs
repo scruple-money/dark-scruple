@@ -5,7 +5,7 @@ use utoipa::{
     openapi::{RefOr, Schema},
 };
 
-pub use thunder_orchard_types::schema::*;
+pub use dark_scruple_types::schema::*;
 
 pub struct OpenApi;
 

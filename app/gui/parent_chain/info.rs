@@ -1,5 +1,5 @@
+use dark_scruple::{chain, mainchain::Tip, types::Amount};
 use eframe::egui::{self, Button};
-use thunder_orchard::{chain, mainchain::Tip, types::Amount};
 
 use crate::{
     app::App,

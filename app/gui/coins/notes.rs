@@ -1,8 +1,8 @@
-use eframe::egui;
-use thunder_orchard::{
+use dark_scruple::{
     types::Amount,
     wallet::{Error, NoteOrigin},
 };
+use eframe::egui;
 
 use crate::{
     app::App,

@@ -22,14 +22,14 @@ pub mod open_api {
 }
 
 pub mod node {
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use l2l_openapi::open_api;
-    use serde::{Deserialize, Serialize};
-    use thunder_orchard_types::{
+    use dark_scruple_types::{
         BlockHash, MainBlockHash, PendingWithdrawal, Transaction, Txid,
         Withdrawal,
         net::{Peer, PeerAddress, PeerConnectionStatus},
     };
+    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+    use l2l_openapi::open_api;
+    use serde::{Deserialize, Serialize};
     use typewit::const_marker::Bool;
     use utoipa::ToSchema;
 
@@ -73,9 +73,9 @@ pub mod node {
     }
 
     pub mod get_block {
+        use dark_scruple_types::{AuxProof, Coinbase, Header};
         use jsonrpsee::{core::RpcResult, proc_macros::rpc};
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
-        use thunder_orchard_types::{AuxProof, Coinbase, Header};
         use utoipa::ToSchema;
 
         use crate::node::TransactionVerbose;
@@ -94,8 +94,8 @@ pub mod node {
         }
 
         pub mod verbosity {
+            use dark_scruple_types::Block;
             use serde::{Serialize, de::DeserializeOwned};
-            use thunder_orchard_types::Block;
             use typewit::const_marker::Bool;
 
             use crate::node::get_block::BlockVerbose;
@@ -138,22 +138,22 @@ pub mod node {
             #[method(name = "get_block")]
             async fn get_block(
                 &self,
-                block_hash: thunder_orchard_types::BlockHash,
+                block_hash: dark_scruple_types::BlockHash,
                 verbose: V,
             ) -> RpcResult<Option<V::Response>>;
         }
 
         pub mod untyped {
+            use dark_scruple_types::{
+                AuxProof, Block, BlockHash, Body, Coinbase, Header,
+                MainBlockHash, MainRef, MerkleRoot, Transaction, Withdrawal,
+            };
             use jsonrpsee::{
                 core::{RpcResult, async_trait},
                 proc_macros::rpc,
             };
             use l2l_openapi::open_api;
             use serde::Serialize;
-            use thunder_orchard_types::{
-                AuxProof, Block, BlockHash, Body, Coinbase, Header,
-                MainBlockHash, MainRef, MerkleRoot, Transaction, Withdrawal,
-            };
             use typewit::const_marker::Bool;
             use utoipa::ToSchema;
 
@@ -191,7 +191,7 @@ pub mod node {
                 #[method(name = "get_block")]
                 async fn get_block(
                     &self,
-                    block_hash: thunder_orchard_types::BlockHash,
+                    block_hash: dark_scruple_types::BlockHash,
                     verbose: Option<bool>,
                 ) -> RpcResult<Option<Response>>;
             }
@@ -203,7 +203,7 @@ pub mod node {
             {
                 async fn get_block(
                     &self,
-                    block_hash: thunder_orchard_types::BlockHash,
+                    block_hash: dark_scruple_types::BlockHash,
                     verbose: Option<bool>,
                 ) -> RpcResult<Option<Response>> {
                     match verbose {
@@ -274,25 +274,25 @@ pub mod node {
             &self,
         ) -> RpcResult<MainBlockHash>;
 
-        /// Get the best sidechain block hash known by Thunder-Orchard
+        /// Get the best sidechain block hash known by Dark Scruple
         #[open_api_method(output_schema(
-            PartialSchema = "schema::Optional<thunder_orchard_types::BlockHash>"
+            PartialSchema = "schema::Optional<dark_scruple_types::BlockHash>"
         ))]
         #[method(name = "get_best_sidechain_block_hash")]
         async fn get_best_sidechain_block_hash(
             &self,
-        ) -> RpcResult<Option<thunder_orchard_types::BlockHash>>;
+        ) -> RpcResult<Option<dark_scruple_types::BlockHash>>;
 
         /// Get the block hash at the specified height in the active chain,
         /// if it exists
         #[open_api_method(output_schema(
-            PartialSchema = "schema::Optional<thunder_orchard_types::BlockHash>"
+            PartialSchema = "schema::Optional<dark_scruple_types::BlockHash>"
         ))]
         #[method(name = "get_block_hash")]
         async fn get_block_hash(
             &self,
             height: u32,
-        ) -> RpcResult<Option<thunder_orchard_types::BlockHash>>;
+        ) -> RpcResult<Option<dark_scruple_types::BlockHash>>;
 
         /// Get transaction by txid
         #[method(name = "get_transaction")]
@@ -337,13 +337,13 @@ pub mod node {
 }
 
 pub mod wallet {
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use l2l_openapi::open_api;
-    use serde::{Deserialize, Serialize};
-    use thunder_orchard_types::{
+    use dark_scruple_types::{
         DepositAddress, ScrupleAddress, ShieldedAddress, Txid,
         wallet::{Balance, ScrupleOutput},
     };
+    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
+    use l2l_openapi::open_api;
+    use serde::{Deserialize, Serialize};
     use utoipa::ToSchema;
 
     use crate::open_api;

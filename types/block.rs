@@ -61,7 +61,7 @@ impl Header {
     /// which does not exist yet, so it must not be used to refer to a block.
     /// See [`Header::block_hash`].
     pub fn hash(&self) -> HeaderHash {
-        const DOMAIN: &[u8] = b"thunder-orchard-header-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-header-v1";
         hashes::hash(&(DOMAIN, self)).into()
     }
 
@@ -73,7 +73,7 @@ impl Header {
     /// long chain, commit to all of its blocks at once, and have a single
     /// proof of work count for each of them.
     pub fn block_hash(&self, aux_proof: &AuxProof) -> BlockHash {
-        const DOMAIN: &[u8] = b"thunder-orchard-block-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-block-v1";
         hashes::hash(&(DOMAIN, self.hash(), aux_proof.0.header.block_hash()))
             .into()
     }
@@ -104,7 +104,7 @@ impl Coinbase {
     where
         Auth: orchard::BundleAuthorization,
     {
-        const DOMAIN: &[u8] = b"thunder-orchard-coinbase-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-coinbase-v1";
         hashes::hash(&(
             DOMAIN,
             height,
@@ -139,7 +139,7 @@ impl Body {
     /// Commits to the whole body, including proofs and signatures, so that a
     /// block hash identifies exactly one body.
     pub fn compute_merkle_root(&self) -> MerkleRoot {
-        const COINBASE_DOMAIN: &[u8] = b"thunder-orchard-coinbase-leaf-v1";
+        const COINBASE_DOMAIN: &[u8] = b"dark-scruple-coinbase-leaf-v1";
         let Self {
             coinbase,
             transactions,

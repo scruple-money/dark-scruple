@@ -122,8 +122,8 @@ fn set_tracing_subscriber(
                 "h2::codec::framed_write",
                 saturating_pred_level(saturating_pred_level(log_level)),
             ),
-            ("thunder_orchard", log_level),
-            ("thunder_orchard_app", log_level),
+            ("dark_scruple", log_level),
+            ("dark_scruple_app", log_level),
             (
                 "tower::buffer::worker",
                 saturating_pred_level(saturating_pred_level(log_level)),
@@ -192,7 +192,7 @@ fn run_egui_app(
     let rpc_addr = url::Url::parse(&format!("http://{}", config.rpc_addr))
         .expect("failed to parse rpc addr");
     eframe::run_native(
-        "Thunder-Orchard",
+        "Dark Scruple",
         native_options,
         Box::new(move |cc| {
             Ok(Box::new(gui::EguiApp::new(
@@ -252,7 +252,7 @@ fn main() -> anyhow::Result<()> {
                     )
                     .await
                     {
-                        let err = thunder_orchard::node::TaskError {
+                        let err = dark_scruple::node::TaskError {
                             task: "RPC server",
                             err: format!("{err:#}"),
                         };

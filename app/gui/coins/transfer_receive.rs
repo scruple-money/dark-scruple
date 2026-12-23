@@ -1,8 +1,8 @@
-use eframe::egui::{self, Button};
-use thunder_orchard::{
+use dark_scruple::{
     types::{Amount, ShieldedAddress},
     wallet::Payment,
 };
+use eframe::egui::{self, Button};
 
 use crate::{
     app::App,

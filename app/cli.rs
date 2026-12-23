@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::{Arg, Parser};
-use thunder_orchard::{
+use dark_scruple::{
     mainchain, miner, pool,
     types::{Network, ScrupleAddress, net::DEFAULT_PORT},
 };
@@ -16,7 +16,7 @@ use crate::util::saturating_pred_level;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub add_peers: HashSet<thunder_orchard::types::net::PeerAddress>,
+    pub add_peers: HashSet<dark_scruple::types::net::PeerAddress>,
     pub datadir: PathBuf,
     pub headless: bool,
     /// If None, logging to file should be disabled.
@@ -29,7 +29,7 @@ pub struct Config {
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub network_magic_override:
-        Option<thunder_orchard::net::peer_message::MagicBytes>,
+        Option<dark_scruple::net::peer_message::MagicBytes>,
     pub pool: Option<pool::Config>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
@@ -107,7 +107,7 @@ static DEFAULT_DATA_DIR: LazyLock<Option<PathBuf>> =
             tracing::warn!("Failed to resolve default data dir");
             None
         }
-        Some(data_dir) => Some(data_dir.join("thunder-orchard")),
+        Some(data_dir) => Some(data_dir.join("dark-scruple")),
     });
 
 const DEFAULT_NET_ADDR: SocketAddr =
@@ -190,7 +190,7 @@ pub(super) struct Cli {
     /// Additional peers to dial on startup, as `host:port`. May be given
     /// more than once. Peers are remembered after connecting to them once.
     #[arg(long = "add-peer")]
-    add_peers: Vec<thunder_orchard::types::net::PeerAddress>,
+    add_peers: Vec<dark_scruple::types::net::PeerAddress>,
     /// Data directory for storing blockchain data.
     /// Wallet data is stored here by default.
     #[command(flatten)]
@@ -200,8 +200,8 @@ pub(super) struct Cli {
     headless: bool,
     /// Directory in which to store log files.
     /// Defaults to `<DATADIR>/logs/v<VERSION>`, where `<DATADIR>` is
-    /// thunder-orchard's data directory, and `<VERSION>` is the
-    /// thunder-orchard app version.
+    /// dark-scruple's data directory, and `<VERSION>` is the
+    /// dark-scruple app version.
     /// By default, only logs at the WARN level and above are logged to file.
     /// If set to the empty string, logging to file will be disabled.
     #[arg(long)]
@@ -248,7 +248,7 @@ pub(super) struct Cli {
     #[arg(long, requires = "pool_token")]
     pool: Option<url::Url>,
     /// Token of this chain's drivechain slot, from the operator of the pool
-    #[arg(long, env = "THUNDER_ORCHARD_POOL_TOKEN", hide_env_values = true)]
+    #[arg(long, env = "DARK_SCRUPLE_POOL_TOKEN", hide_env_values = true)]
     pool_token: Option<String>,
     /// Socket address to host the private RPC server
     #[arg(default_value_t = DEFAULT_RPC_ADDR, long, short)]
