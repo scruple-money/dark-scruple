@@ -12,23 +12,22 @@ use incrementalmerkletree::{Position, frontier};
 use nonempty::NonEmpty;
 use orchard::{
     builder::BundleType,
-    bundle::EffectsOnly,
+    bundle::BundleVersion,
     primitives::redpallas::{self, Binding, SigType},
 };
-use rand_core_compat::Rng010;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_with::{
     Bytes, DeserializeAs, FromInto, IfIsHumanReadable, hex::Hex, serde_as,
 };
 use thiserror::Error;
 use utoipa::ToSchema;
+use zcash_note_encryption::note_bytes::NoteBytesData;
 
 pub use orchard::{
     builder::{
         BuildError, BundleMetadata, InProgress, InProgressSignatures,
         OutputError, SpendError, Unauthorized, Unproven,
     },
-    bundle::Authorization as BundleAuthorization,
     circuit::{ProvingKey, VerifyingKey},
     keys::{
         FullViewingKey, IncomingViewingKey, OutgoingViewingKey, Scope,
@@ -40,7 +39,23 @@ pub use orchard::{
 };
 pub use rand::rand_core::{self, CryptoRng};
 
+use crate::Amount;
 pub use crate::address::ShieldedAddress as Address;
+
+/// Authorization of a bundle whose anchor is known
+pub trait BundleAuthorization:
+    orchard::bundle::Authorization<Anchor = orchard::Anchor>
+{
+}
+
+impl<T> BundleAuthorization for T where
+    T: orchard::bundle::Authorization<Anchor = orchard::Anchor>
+{
+}
+
+/// The version of every bundle on this chain: the latest one that lets a
+/// bundle pay other addresses.
+pub const BUNDLE_VERSION: BundleVersion = BundleVersion::ironwood_v3();
 
 #[cfg(feature = "shardtree")]
 pub mod shardtree_db;
@@ -405,7 +420,7 @@ impl From<TransmittedNoteCiphertextRepr<'_, Owned>>
     fn from(repr: TransmittedNoteCiphertextRepr<'_, Owned>) -> Self {
         Self {
             epk_bytes: repr.epk_bytes,
-            enc_ciphertext: repr.enc_ciphertext,
+            enc_ciphertext: NoteBytesData(repr.enc_ciphertext),
             out_ciphertext: repr.out_ciphertext,
         }
     }
@@ -419,7 +434,7 @@ impl<'a> From<&'a orchard::note::TransmittedNoteCiphertext>
     ) -> Self {
         Self {
             epk_bytes: &encrypted_note.epk_bytes,
-            enc_ciphertext: &encrypted_note.enc_ciphertext,
+            enc_ciphertext: &encrypted_note.enc_ciphertext.0,
             out_ciphertext: &encrypted_note.out_ciphertext,
         }
     }
@@ -451,17 +466,17 @@ pub struct TransmittedNoteCiphertext(orchard::note::TransmittedNoteCiphertext);
 
 impl TransmittedNoteCiphertext {
     fn memo_ciphertext(&self) -> [u8; 512] {
-        self.0.enc_ciphertext[32..=543].try_into().unwrap()
+        self.0.enc_ciphertext.0[32..=543].try_into().unwrap()
     }
 
     /// Additional encrypted data after the memo field
     fn additional_ciphertext(&self) -> [u8; 20] {
-        self.0.enc_ciphertext[544..=563].try_into().unwrap()
+        self.0.enc_ciphertext.0[544..=563].try_into().unwrap()
     }
 
     /// Authentication tag at the end of the encrypted ciphertext
     fn auth_tag_ciphertext(&self) -> [u8; 16] {
-        self.0.enc_ciphertext[564..].try_into().unwrap()
+        self.0.enc_ciphertext.0[564..].try_into().unwrap()
     }
 
     /// Outgoing ciphertext
@@ -626,12 +641,18 @@ struct CompactActionRepr {
 
 impl From<&orchard::note_encryption::CompactAction> for CompactActionRepr {
     fn from(action: &orchard::note_encryption::CompactAction) -> Self {
+        use orchard::note_encryption::IronwoodDomain;
         use zcash_note_encryption::ShieldedOutput;
+        // Type is ambiguous without specifying a domain, but the ciphertext
+        // does not depend on it
+        let enc_ciphertext =
+            ShieldedOutput::<IronwoodDomain>::enc_ciphertext_compact(action);
         Self {
             nullifier: action.nullifier().into(),
             cmx: action.cmx().into(),
-            epk_bytes: action.ephemeral_key().0,
-            enc_ciphertext: *action.enc_ciphertext(),
+            epk_bytes: ShieldedOutput::<IronwoodDomain>::ephemeral_key(action)
+                .0,
+            enc_ciphertext: enc_ciphertext.0,
         }
     }
 }
@@ -745,7 +766,7 @@ impl BundleFromParts for Authorized {
             value_balance,
             anchor,
             authorization.0,
-            orchard::bundle::ProofSizeEnforcement::Strict,
+            BUNDLE_VERSION,
         )
         .map_err(|err| InvalidBundleError::Bundle(err.to_string()))?;
         let bundle = native.map_authorization(
@@ -758,24 +779,6 @@ impl BundleFromParts for Authorized {
             |_: &mut (), auth: orchard::bundle::Authorized| Authorized(auth),
         );
         Ok(bundle)
-    }
-}
-
-impl BundleFromParts for EffectsOnly {
-    fn bundle_from_parts(
-        actions: NonEmpty<orchard::Action<Self::SpendAuth>>,
-        flags: orchard::bundle::Flags,
-        value_balance: i64,
-        anchor: orchard::tree::Anchor,
-        authorization: Self,
-    ) -> Result<orchard::bundle::Bundle<Self, i64>, InvalidBundleError> {
-        Ok(orchard::bundle::Bundle::from_parts(
-            actions,
-            flags,
-            value_balance,
-            anchor,
-            authorization,
-        ))
     }
 }
 
@@ -997,6 +1000,12 @@ impl BundleFlags {
     pub fn spends_enabled(&self) -> bool {
         self.0.spends_enabled()
     }
+
+    fn to_byte(self) -> u8 {
+        self.0
+            .to_byte(BUNDLE_VERSION)
+            .expect("every flag set is representable in the bundle version")
+    }
 }
 
 impl BorshSerialize for BundleFlags {
@@ -1004,7 +1013,7 @@ impl BorshSerialize for BundleFlags {
         &self,
         writer: &mut W,
     ) -> std::io::Result<()> {
-        BorshSerialize::serialize(&self.0.to_byte(), writer)
+        BorshSerialize::serialize(&self.to_byte(), writer)
     }
 }
 
@@ -1019,7 +1028,7 @@ impl<'de> Deserialize<'de> for BundleFlags {
         struct UnexpectedBits(u8);
 
         let repr: u8 = u8::deserialize(deserializer)?;
-        match orchard::bundle::Flags::from_byte(repr) {
+        match orchard::bundle::Flags::from_byte(repr, BUNDLE_VERSION) {
             Some(flags) => Ok(Self(flags)),
             None => {
                 let err = UnexpectedBits(repr);
@@ -1034,7 +1043,7 @@ impl Serialize for BundleFlags {
     where
         S: Serializer,
     {
-        Serialize::serialize(&self.0.to_byte(), serializer)
+        Serialize::serialize(&self.to_byte(), serializer)
     }
 }
 
@@ -1241,7 +1250,8 @@ impl Authorized {
     }
 }
 
-impl BundleAuthorization for Authorized {
+impl orchard::bundle::Authorization for Authorized {
+    type Anchor = orchard::Anchor;
     type SpendAuth = Signature<SpendAuth>;
 }
 
@@ -1385,12 +1395,19 @@ impl Note {
         Address(self.0.recipient())
     }
 
-    pub fn value(&self) -> bitcoin::Amount {
-        bitcoin::Amount::from_sat(self.0.value().inner())
+    pub fn value(&self) -> Amount {
+        Amount::from_grains(self.0.value().inner())
     }
 
     pub fn nullifier(&self, fvk: &FullViewingKey) -> Nullifier {
         Nullifier::wrap(self.0.nullifier(fvk))
+    }
+
+    /// The commitment that is appended to the note commitment tree
+    pub fn cmx(&self) -> ExtractedNoteCommitment {
+        let cmx: orchard::note::ExtractedNoteCommitment =
+            self.0.commitment().into();
+        cmx.into()
     }
 }
 
@@ -1418,6 +1435,7 @@ impl<'de> Deserialize<'de> for Note {
             orchard::value::NoteValue::from_raw(value),
             rho.0,
             rseed.0,
+            BUNDLE_VERSION.note_version(),
         )
         .into_option();
         match note {
@@ -1443,11 +1461,12 @@ impl Serialize for Note {
 }
 
 /// The proving key for the Orchard Action circuit
-pub static PROVING_KEY: LazyLock<ProvingKey> = LazyLock::new(ProvingKey::build);
+pub static PROVING_KEY: LazyLock<ProvingKey> =
+    LazyLock::new(|| ProvingKey::build(BUNDLE_VERSION.circuit_version()));
 
 /// The verifying key for the Orchard Action circuit
 pub static VERIFYING_KEY: LazyLock<VerifyingKey> =
-    LazyLock::new(VerifyingKey::build);
+    LazyLock::new(|| VerifyingKey::build(BUNDLE_VERSION.circuit_version()));
 
 /// Errors when trying to verify a bundle proof
 #[derive(Debug, Error)]
@@ -1523,8 +1542,7 @@ where
     #[serde_as(as = "SerializeBorrow<NonEmpty<Action<Auth::SpendAuth>>>")]
     actions: O::Value<NonEmpty<Action<Auth::SpendAuth>>>,
     flags: BundleFlags,
-    #[serde(with = "bitcoin::amount::serde::as_sat")]
-    balance: bitcoin::amount::SignedAmount,
+    balance: i64,
     anchor: Anchor,
     #[serde_as(as = "SerializeBorrow<Auth>")]
     authorization: O::Value<Auth>,
@@ -1584,7 +1602,7 @@ where
         // Bundle flags
         BorshSerialize::serialize(&flags, writer)?;
         // Value balance
-        BorshSerialize::serialize(&balance.to_sat(), writer)?;
+        BorshSerialize::serialize(balance, writer)?;
         // Anchor
         BorshSerialize::serialize(&anchor, writer)?;
         Ok(())
@@ -1614,20 +1632,6 @@ where
     }
 }
 
-/// Serialization structure as defined in ZIP-244.
-impl<'a, O> BorshSerialize for BundleRepr<'a, EffectsOnly, O>
-where
-    O: Ownership<'a>,
-{
-    fn serialize<W: std::io::Write>(
-        &self,
-        writer: &mut W,
-    ) -> std::io::Result<()> {
-        let () = self.borsh_serialize_without_auth(writer)?;
-        Ok(())
-    }
-}
-
 impl<Auth> TryFrom<BundleRepr<'_, Auth, Owned>>
     for orchard::bundle::Bundle<Auth, i64>
 where
@@ -1641,7 +1645,7 @@ where
         Auth::bundle_from_parts(
             peel_nonempty(repr.actions),
             repr.flags.0,
-            repr.balance.to_sat(),
+            repr.balance,
             repr.anchor.0,
             repr.authorization,
         )
@@ -1696,8 +1700,9 @@ where
         BundleFlags::wrap_ref(self.0.flags())
     }
 
-    pub fn value_balance(&self) -> bitcoin::amount::SignedAmount {
-        bitcoin::amount::SignedAmount::from_sat(*self.0.value_balance())
+    /// Net value (grains) that leaves the shielded pool
+    pub fn value_balance(&self) -> i64 {
+        *self.0.value_balance()
     }
 
     pub fn anchor(&self) -> &Anchor {
@@ -1774,10 +1779,7 @@ where
     where
         R: CryptoRng,
     {
-        let bundle = self
-            .0
-            .create_proof(&PROVING_KEY, Rng010(rng))?
-            .map_authorization(
+        let bundle = self.0.create_proof(&PROVING_KEY, rng)?.map_authorization(
             &mut (),
             |_: &mut (),
              _: &InProgress<orchard::Proof, S>,
@@ -1811,7 +1813,7 @@ impl Bundle<InProgress<BundleProof, Unauthorized>> {
                 peel_inprogress_proof(auth),
         );
         bundle
-            .apply_signatures(Rng010(rng), sighash, signing_keys)
+            .apply_signatures(rng, sighash, signing_keys)
             .map(|bundle| Bundle(bundle).wrap())
     }
 }
@@ -1960,12 +1962,29 @@ impl Builder {
         flags: BundleFlags,
         bundle_required: bool,
         anchor: Anchor,
-    ) -> Self {
+    ) -> Result<Self, BuildError> {
         let bundle_type = BundleType::Transactional {
-            flags: flags.0,
             bundle_required,
+            pad_to_minimum: None,
         };
-        Self(orchard::builder::Builder::new(bundle_type, anchor.0))
+        orchard::builder::Builder::new(
+            bundle_type,
+            BUNDLE_VERSION,
+            flags.0,
+            anchor.0,
+        )
+        .map(Self)
+    }
+
+    /// Builder for a coinbase bundle, which cannot spend anything
+    pub fn new_coinbase() -> Result<Self, BuildError> {
+        orchard::builder::Builder::new(
+            BundleType::Coinbase,
+            BUNDLE_VERSION,
+            BundleFlags::SPENDS_DISABLED.0,
+            Anchor::empty_tree().0,
+        )
+        .map(Self)
     }
 
     pub fn add_spend(
@@ -2017,8 +2036,9 @@ impl Builder {
         self.0.outputs()
     }
 
-    pub fn value_balance(&self) -> Result<bitcoin::SignedAmount, BalanceError> {
-        self.0.value_balance().map(bitcoin::SignedAmount::from_sat)
+    /// Net value (grains) that leaves the shielded pool
+    pub fn value_balance(&self) -> Result<i64, BalanceError> {
+        self.0.value_balance()
     }
 
     /// If an [`OutgoingVerifyingKey`] is provided and fewer than
@@ -2063,7 +2083,7 @@ impl Builder {
         }
         let res = self
             .0
-            .build(Rng010(rng))?
+            .build(rng)?
             .map(|(bundle, meta)| (Bundle(bundle), meta));
         Ok(res)
     }
@@ -2169,7 +2189,7 @@ impl Serialize for NonEmptyFrontier {
 type FrontierRepr<'a, O> = Option<NonEmptyFrontierRepr<'a, O>>;
 
 /// Orchard frontier
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
 #[repr(transparent)]
 #[serde(try_from = "FrontierRepr<'_, OwnedVec>")]
 pub struct Frontier(
@@ -2244,12 +2264,11 @@ impl Serialize for Frontier {
 mod spend_auth_tests {
     use super::*;
     use crate::{
-        AuthorizationError, Transaction,
-        authorization::{self, BatchVerificationContext},
+        AuthorizationError, ScrupleAddress, Transaction, Withdrawal,
+        authorization,
     };
     use incrementalmerkletree::{Hashable, Level};
     use rand::SeedableRng;
-    use rustreexo::accumulator::proof::Proof;
 
     /// Forge a note owned by a fresh key, plus a one-leaf merkle path + anchor.
     fn forge_spend<R>(
@@ -2295,6 +2314,7 @@ mod spend_auth_tests {
             NoteValue::from_raw(1000),
             rho,
             rseed,
+            BUNDLE_VERSION.note_version(),
         )
         .into_option()
         .unwrap();
@@ -2308,13 +2328,24 @@ mod spend_auth_tests {
         (fvk, ask, note, path, anchor)
     }
 
+    fn withdrawal() -> Withdrawal {
+        Withdrawal {
+            receiver: ScrupleAddress {
+                version: 1,
+                hash: [5; 32],
+            },
+            payout: Amount::from_grains(900),
+        }
+    }
+
     /// Build a fully valid, signed shielded-spend transaction.
     fn signed_tx<R>(mut rng: R) -> Transaction
     where
         R: CryptoRng,
     {
         let (fvk, ask, note, path, anchor) = forge_spend(&mut rng);
-        let mut builder = Builder::new(BundleFlags::ENABLED, false, anchor);
+        let mut builder =
+            Builder::new(BundleFlags::ENABLED, false, anchor).unwrap();
         builder
             .add_spend(fvk.clone(), Note::wrap(note), path)
             .unwrap();
@@ -2332,35 +2363,52 @@ mod spend_auth_tests {
             builder.build(&mut rng, Some(ovk)).unwrap().unwrap();
         let proven = unauth.create_proof(&mut rng).unwrap();
         let tx = Transaction {
-            inputs: Vec::new().into(),
-            proof: Proof::default(),
-            outputs: Vec::new().into(),
-            orchard_bundle: Some(proven),
+            orchard_bundle: proven,
+            withdrawal: Some(withdrawal()),
         };
-        authorization::sign_orchard(rng, &[ask], tx).unwrap()
+        authorization::sign_transaction(rng, &[ask], tx).unwrap()
     }
 
     /// A correctly signed shielded spend passes spend-auth verification.
     #[test]
     fn valid_spend_auth_accepted() {
         let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
-        let batch_verification_ctxt = BatchVerificationContext::new(&mut rng);
         let tx = signed_tx(&mut rng);
         let txid = tx.txid();
-        let bundle = tx.orchard_bundle.as_ref().unwrap();
-        bundle
+        tx.orchard_bundle
             .verify_spend_auth_signatures(txid.as_slice())
             .unwrap();
-        bundle.verify_proof().unwrap();
-        let authtx = crate::AuthorizedTransaction {
-            transaction: tx.clone(),
-            authorizations: Vec::new(),
-        };
-        authorization::verify_authorized_transaction(
-            &batch_verification_ctxt,
-            &authtx,
-        )
-        .unwrap();
+        tx.orchard_bundle.verify_proof().unwrap();
+        authorization::verify_transaction(&tx).unwrap();
+        // Spends 1000, withdraws 900
+        assert_eq!(tx.get_fee().unwrap(), Amount::from_grains(100));
+        // The encoding round trips
+        let decoded: Transaction =
+            serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
+        assert_eq!(decoded.txid(), txid);
+        authorization::verify_transaction(&decoded).unwrap();
+    }
+
+    /// The signatures cover the withdrawal, so nobody who relays a
+    /// transaction can redirect it or change its payout.
+    #[test]
+    fn withdrawal_cannot_be_tampered_with() {
+        let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
+        let tx = signed_tx(&mut rng);
+        let mut redirected = withdrawal();
+        redirected.receiver.hash = [6; 32];
+        let mut reduced = withdrawal();
+        reduced.payout = Amount::from_grains(899);
+        for tampered in [Some(redirected), Some(reduced), None] {
+            let tx = Transaction {
+                orchard_bundle: tx.orchard_bundle.clone(),
+                withdrawal: tampered,
+            };
+            assert!(matches!(
+                authorization::verify_transaction(&tx),
+                Err(AuthorizationError::OrchardSignature(_))
+            ));
+        }
     }
 
     /// A spend with a forged/invalid spend-auth signature is rejected, even
@@ -2368,7 +2416,6 @@ mod spend_auth_tests {
     #[test]
     fn invalid_spend_auth_rejected() {
         let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
-        let batch_verification_ctxt = BatchVerificationContext::new(&mut rng);
         let tx = signed_tx(&mut rng);
         let txid = tx.txid();
         let sighash = txid.0;
@@ -2376,7 +2423,7 @@ mod spend_auth_tests {
         // Replace the first action's spend-auth signature with a signature from
         // an unrelated key. This does not change the txid (which excludes
         // authorizations), the binding signature, or the proof.
-        let raw = tx.orchard_bundle.unwrap().0;
+        let raw = tx.orchard_bundle.0;
         let bogus_sk = loop {
             let mut b = [0u8; 32];
             rand::Rng::fill_bytes(&mut rng, &mut b);
@@ -2384,7 +2431,7 @@ mod spend_auth_tests {
                 break k;
             }
         };
-        let bogus = Signature::wrap(bogus_sk.sign(Rng010(rng), &sighash));
+        let bogus = Signature::wrap(bogus_sk.sign(rng, &sighash));
         let mut new_actions: Vec<orchard::Action<Signature<SpendAuth>>> = raw
             .actions()
             .iter()
@@ -2423,14 +2470,12 @@ mod spend_auth_tests {
         );
 
         let tampered_tx = Transaction {
-            inputs: Vec::new().into(),
-            proof: Proof::default(),
-            outputs: Vec::new().into(),
-            orchard_bundle: Some(tampered),
+            orchard_bundle: tampered,
+            withdrawal: tx.withdrawal,
         };
         // Same txid, valid binding signature, valid proof.
         assert_eq!(tampered_tx.txid().0, sighash);
-        let bundle = tampered_tx.orchard_bundle.as_ref().unwrap();
+        let bundle = &tampered_tx.orchard_bundle;
         bundle.verify_proof().unwrap();
         let bvk = bundle.binding_validating_key();
         bvk.verify(
@@ -2444,16 +2489,55 @@ mod spend_auth_tests {
                 .verify_spend_auth_signatures(tampered_tx.txid().as_slice())
                 .is_err()
         );
-        let authtx = crate::AuthorizedTransaction {
-            transaction: tampered_tx,
-            authorizations: Vec::new(),
-        };
         assert!(matches!(
-            authorization::verify_authorized_transaction(
-                &batch_verification_ctxt,
-                &authtx,
-            ),
+            authorization::verify_transaction(&tampered_tx),
             Err(AuthorizationError::OrchardSignature(_))
         ));
+    }
+
+    /// A coinbase bundle creates value, and cannot be reused in another block
+    #[test]
+    fn coinbase_is_bound_to_its_block() {
+        let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
+        let (fvk, _, _, _, _) = forge_spend(&mut rng);
+        let mut builder = Builder::new_coinbase().unwrap();
+        builder
+            .add_output(
+                None,
+                Address::wrap(fvk.address_at(0u32, Scope::External)),
+                NoteValue::from_raw(70),
+                [0u8; 512],
+            )
+            .unwrap();
+        let (bundle, _) = builder.build(&mut rng, None).unwrap().unwrap();
+        let bundle = bundle.create_proof(&mut rng).unwrap();
+        let parent = Some(crate::BlockHash([1; 32]));
+        let sighash = crate::Coinbase::sighash(3, parent, &bundle);
+        let coinbase = crate::Coinbase {
+            orchard_bundle: Some(
+                bundle.apply_signatures(&mut rng, sighash, &[]).unwrap(),
+            ),
+        };
+        assert_eq!(coinbase.value(), Some(Amount::from_grains(70)));
+        authorization::verify_coinbase(3, parent, &coinbase).unwrap();
+        for (height, parent) in
+            [(4, parent), (3, None), (3, Some(crate::BlockHash([2; 32])))]
+        {
+            assert!(
+                authorization::verify_coinbase(height, parent, &coinbase)
+                    .is_err()
+            );
+        }
+        // Only the recipient can read the note
+        let bundle = coinbase.orchard_bundle.as_ref().unwrap();
+        let ivk = fvk.to_ivk(Scope::External);
+        assert_eq!(bundle.decrypt_outputs_with_keys(&[ivk]).len(), 1);
+        let other =
+            FullViewingKey::from(&SpendingKey::from_bytes([9; 32]).unwrap());
+        assert!(
+            bundle
+                .decrypt_outputs_with_keys(&[other.to_ivk(Scope::External)])
+                .is_empty()
+        );
     }
 }

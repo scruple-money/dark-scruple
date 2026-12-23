@@ -1,7 +1,14 @@
 # The Rust version is NOT pinned by this tag — it comes from
 # rust-toolchain.toml, which rustup in this image reads. The tag only
 # bootstraps rustup, so it deliberately floats on the latest 1.x.
+#
+# The scruple sources are a separate build context:
+#   docker build --build-context scruple=../scruple .
 FROM rust:1-slim-bookworm AS builder
+# Needed for RandomX
+RUN apt-get update \
+    && apt-get install --yes --no-install-recommends cmake g++ git make \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /workspace
 
 # Install the pinned toolchain before copying the source, so the download
@@ -9,6 +16,7 @@ WORKDIR /workspace
 COPY rust-toolchain.toml .
 RUN rustup toolchain install
 
+COPY --from=scruple . /scruple
 COPY . .
 
 RUN cargo build --locked --release

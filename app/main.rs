@@ -12,7 +12,6 @@ mod app;
 mod cli;
 mod gui;
 mod line_buffer;
-mod path_prefix;
 mod rpc_server;
 mod util;
 
@@ -114,7 +113,6 @@ fn set_tracing_subscriber(
     let targets_filter = {
         let default_directives_str = targets_directive_str([
             ("", saturating_pred_level(log_level)),
-            ("bip300301", log_level),
             ("jsonrpsee_core::tracing", log_level),
             (
                 "h2::codec::framed_read",
@@ -227,11 +225,11 @@ fn main() -> anyhow::Result<()> {
     let app_config = app::Config {
         add_peers: config.add_peers,
         datadir: config.datadir,
-        mainchain_grpc_url: config.mainchain_grpc_url,
-        mainchain_grpc_ca_cert: config.mainchain_grpc_ca_cert,
+        main_chain: config.main_chain,
+        mine: config.mine,
+        miner: config.miner,
         mnemonic_seed_phrase_path: config.mnemonic_seed_phrase_path,
         net_addr: config.net_addr,
-        network: config.network,
         network_magic_override: config.network_magic_override,
         server_names: config.server_names,
         wallet_dir: config.wallet_dir,

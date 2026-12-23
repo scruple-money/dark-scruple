@@ -1,607 +1,115 @@
 use thiserror::Error;
 
-use crate::{net::peer::PeerStateId, state::error as state, types::Txid};
+use crate::{chain, types::Version};
 
-/// Errors that are potentially recoverable by reconnecting.
-/// Does not imply anything regarding error fatality.
-pub(crate) trait Recoverable {
-    fn may_reconnect(&self) -> bool;
+#[derive(Debug, Error)]
+pub enum Send {
+    #[error("connection already closed")]
+    ClosedStream(#[from] quinn::ClosedStream),
+    #[error("connection error")]
+    Connection(#[from] quinn::ConnectionError),
+    #[error("failed to serialize message")]
+    SerializeMessage(#[source] bincode::Error),
+    #[error("timed out")]
+    Timeout,
+    #[error("write error")]
+    Write(#[from] quinn::WriteError),
 }
 
-impl Recoverable for quinn::ClosedStream {
-    fn may_reconnect(&self) -> bool {
-        true
-    }
-}
-
-impl Recoverable for quinn::ConnectionError {
-    fn may_reconnect(&self) -> bool {
-        match self {
-            Self::ApplicationClosed(_)
-            | Self::CidsExhausted
-            | Self::ConnectionClosed(_)
-            | Self::LocallyClosed
-            | Self::Reset
-            | Self::TimedOut => true,
-            Self::TransportError(_) | Self::VersionMismatch => false,
-        }
-    }
-}
-
-impl Recoverable for quinn::ReadError {
-    fn may_reconnect(&self) -> bool {
-        match self {
-            Self::ClosedStream
-            | Self::IllegalOrderedRead
-            | Self::Reset(_)
-            | Self::ZeroRttRejected => true,
-            Self::ConnectionLost(err) => err.may_reconnect(),
-        }
-    }
-}
-
-impl Recoverable for quinn::ReadExactError {
-    fn may_reconnect(&self) -> bool {
-        match self {
-            Self::FinishedEarly(_) => true,
-            Self::ReadError(err) => err.may_reconnect(),
-        }
-    }
-}
-
-impl Recoverable for quinn::ReadToEndError {
-    fn may_reconnect(&self) -> bool {
-        match self {
-            Self::Read(err) => err.may_reconnect(),
-            Self::TooLong => true,
-        }
-    }
-}
-
-impl Recoverable for quinn::WriteError {
-    fn may_reconnect(&self) -> bool {
-        match self {
-            Self::ClosedStream | Self::Stopped(_) | Self::ZeroRttRejected => {
-                true
-            }
-            Self::ConnectionLost(err) => err.may_reconnect(),
-        }
-    }
-}
-
-pub(in crate::net::peer) mod connection {
-    use thiserror::Error;
-
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(Debug, Error)]
-    pub enum Send {
-        #[error("connection already closed")]
-        ClosedStream(#[from] quinn::ClosedStream),
-        #[error("connection error")]
-        Connection(#[from] quinn::ConnectionError),
-        #[error("failed to serialize message")]
-        SerializeMessage(#[source] bincode::Error),
-        #[error("write error ({stream_id})")]
-        Write {
-            stream_id: quinn::StreamId,
-            source: quinn::WriteError,
-        },
-    }
-
-    impl Recoverable for Send {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::SerializeMessage(_) => true,
-                Self::ClosedStream(err) => err.may_reconnect(),
-                Self::Connection(err) => err.may_reconnect(),
-                Self::Write {
-                    stream_id: _,
-                    source,
-                } => source.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to send heartbeat")]
-    #[repr(transparent)]
-    pub struct SendHeartbeat(#[source] Send);
-
-    impl<E> From<E> for SendHeartbeat
-    where
-        Send: From<E>,
-    {
-        fn from(err: E) -> Self {
-            Self(err.into())
-        }
-    }
-
-    impl Recoverable for SendHeartbeat {
-        fn may_reconnect(&self) -> bool {
-            self.0.may_reconnect()
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to send request")]
-    #[repr(transparent)]
-    pub struct SendRequest(#[source] Send);
-
-    impl<E> From<E> for SendRequest
-    where
-        Send: From<E>,
-    {
-        fn from(err: E) -> Self {
-            Self(err.into())
-        }
-    }
-
-    impl Recoverable for SendRequest {
-        fn may_reconnect(&self) -> bool {
-            self.0.may_reconnect()
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to send response")]
-    pub struct SendResponse(#[source] Send);
-
-    impl<E> From<E> for SendResponse
-    where
-        Send: From<E>,
-    {
-        fn from(err: E) -> Self {
-            Self(err.into())
-        }
-    }
-
-    impl Recoverable for SendResponse {
-        fn may_reconnect(&self) -> bool {
-            self.0.may_reconnect()
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum SendMessage {
-        #[error(transparent)]
-        Heartbeat(#[from] SendHeartbeat),
-        #[error(transparent)]
-        Request(#[from] SendRequest),
-    }
-
-    impl Recoverable for SendMessage {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Heartbeat(err) => err.may_reconnect(),
-                Self::Request(err) => err.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum Receive {
-        #[error("received incorrect magic: {}", const_hex::encode(.0))]
-        BadMagic(crate::net::peer::message::MagicBytes),
-        #[error("connection error")]
-        Connection(#[from] quinn::ConnectionError),
-        #[error("failed to deserialize message")]
-        DeserializeMessage(#[source] bincode::Error),
-        #[error("failed to read magic bytes")]
-        ReadMagic(#[source] quinn::ReadExactError),
-        #[error("read to end error")]
-        ReadToEnd(#[from] quinn::ReadToEndError),
-        #[error("timed out waiting for response")]
-        Timeout,
-    }
-
-    impl Recoverable for Receive {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::BadMagic(_) | Self::DeserializeMessage(_) => false,
-                Self::Timeout => true,
-                Self::Connection(err) => err.may_reconnect(),
-                Self::ReadMagic(err) => err.may_reconnect(),
-                Self::ReadToEnd(err) => err.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to receive request from peer")]
-    #[repr(transparent)]
-    pub struct ReceiveRequest(#[source] Receive);
-
-    impl<E> From<E> for ReceiveRequest
-    where
-        Receive: From<E>,
-    {
-        fn from(err: E) -> Self {
-            Self(err.into())
-        }
-    }
-
-    impl Recoverable for ReceiveRequest {
-        fn may_reconnect(&self) -> bool {
-            self.0.may_reconnect()
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to receive response from peer")]
-    #[repr(transparent)]
-    pub struct ReceiveResponse(#[source] Receive);
-
-    impl<E> From<E> for ReceiveResponse
-    where
-        Receive: From<E>,
-    {
-        fn from(err: E) -> Self {
-            Self(err.into())
-        }
-    }
-
-    impl Recoverable for ReceiveResponse {
-        fn may_reconnect(&self) -> bool {
-            self.0.may_reconnect()
-        }
-    }
-}
-
-pub(in crate::net::peer) mod channel_pool {
-    use thiserror::Error;
-
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(Debug, Error)]
-    pub enum Task {
-        #[error("Send heartbeat task error")]
-        Heartbeat(#[source] tokio::task::JoinError),
-        #[error("Send request task error")]
-        Request(#[source] tokio::task::JoinError),
-    }
-
-    impl Recoverable for Task {
-        fn may_reconnect(&self) -> bool {
-            true
-        }
-    }
-
-    #[allow(clippy::duplicated_attributes)]
-    #[derive(transitive::Transitive, Debug, Error)]
-    #[transitive(
-        from(super::connection::SendHeartbeat, super::connection::SendMessage),
-        from(super::connection::SendRequest, super::connection::SendMessage)
-    )]
-    pub enum SendMessage {
-        #[error(transparent)]
-        Connection(#[from] super::connection::SendMessage),
-        #[error(transparent)]
-        Task(#[from] Task),
-    }
-
-    impl Recoverable for SendMessage {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Connection(err) => err.may_reconnect(),
-                Self::Task(err) => err.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to spawn task to send heartbeat message: receiver dropped")]
-    pub struct SpawnHeartbeatTask;
-
-    impl Recoverable for SpawnHeartbeatTask {
-        fn may_reconnect(&self) -> bool {
-            true
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to spawn task to send request message: receiver dropped")]
-    pub struct SpawnRequestTask;
-
-    impl Recoverable for SpawnRequestTask {
-        fn may_reconnect(&self) -> bool {
-            true
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum SpawnTask {
-        #[error(transparent)]
-        Heartbeat(#[from] SpawnHeartbeatTask),
-        #[error(transparent)]
-        Request(#[from] SpawnRequestTask),
-    }
-
-    impl Recoverable for SpawnTask {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Heartbeat(err) => err.may_reconnect(),
-                Self::Request(err) => err.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum Error {
-        #[error(transparent)]
-        SendMessage(#[from] SendMessage),
-        #[error(transparent)]
-        SpawnTask(#[from] SpawnTask),
-    }
-
-    impl Recoverable for Error {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::SendMessage(err) => err.may_reconnect(),
-                Self::SpawnTask(err) => err.may_reconnect(),
-            }
-        }
-    }
-}
-
-pub(in crate::net::peer) mod request_queue {
-    use thiserror::Error;
-
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(Debug, Error)]
-    #[error("Failed to add heartbeat to send queue")]
-    pub struct SendHeartbeat;
-
-    impl Recoverable for SendHeartbeat {
-        fn may_reconnect(&self) -> bool {
-            true
-        }
-    }
-
-    #[derive(Debug, Error)]
-    #[error("Failed to add request to send queue")]
-    pub struct SendRequest;
-
-    impl Recoverable for SendRequest {
-        fn may_reconnect(&self) -> bool {
-            true
-        }
-    }
-
-    #[allow(clippy::duplicated_attributes)]
-    #[derive(transitive::Transitive, Debug, Error)]
-    #[transitive(
-        from(super::channel_pool::SendMessage, super::channel_pool::Error),
-        from(
-            super::channel_pool::SpawnHeartbeatTask,
-            super::channel_pool::SpawnTask
-        ),
-        from(
-            super::channel_pool::SpawnRequestTask,
-            super::channel_pool::SpawnTask
-        ),
-        from(super::channel_pool::SpawnTask, super::channel_pool::Error)
-    )]
-    pub enum Error {
-        #[error(transparent)]
-        ChannelPool(#[from] super::channel_pool::Error),
-        #[error("Failed to push peer response")]
-        PushPeerResponse,
-    }
-
-    impl Recoverable for Error {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::ChannelPool(err) => err.may_reconnect(),
-                Self::PushPeerResponse => true,
-            }
-        }
-    }
-}
-
-pub(in crate::net::peer) mod blocking_task {
-    use thiserror::Error;
-
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(Debug, Error)]
-    pub enum TaskError {
-        #[error("archive error")]
-        Archive(#[from] crate::archive::Error),
-        #[error("peer should be banned; {0}")]
-        PeerBan(#[from] crate::net::peer::BanReason),
-        #[error(transparent)]
-        ReadTxn(#[from] sneed::env::error::ReadTxn),
-        #[error("Failed to push info message")]
-        SendInfo,
-        #[error(transparent)]
-        SendRequest(#[from] super::request_queue::SendRequest),
-        #[error("state error")]
-        State(#[from] crate::state::Error),
-    }
-
-    impl Recoverable for TaskError {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Archive(_)
-                | Self::ReadTxn(_)
-                | Self::SendInfo
-                | Self::State(_) => true,
-                Self::PeerBan(_) => false,
-                Self::SendRequest(err) => err.may_reconnect(),
-            }
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum Error {
-        #[error("Failed to execute blocking task to completion")]
-        Join(#[from] tokio::task::JoinError),
-        #[error(transparent)]
-        Task(Box<TaskError>),
-    }
-
-    impl From<TaskError> for Error {
-        fn from(err: TaskError) -> Self {
-            Self::Task(Box::new(err))
-        }
-    }
-
-    impl Recoverable for Error {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Join(_) => true,
-                Self::Task(err) => err.may_reconnect(),
-            }
-        }
-    }
-}
-
-pub(in crate::net::peer) mod forward_response {
-    use thiserror::Error;
-
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(Debug, Error)]
-    pub enum TaskError {
-        #[error("archive error")]
-        Archive(#[source] Box<crate::archive::Error>),
-        #[error("bincode error")]
-        Bincode(#[from] bincode::Error),
-        #[error(transparent)]
-        ReadTxn(#[from] sneed::env::error::ReadTxn),
-    }
-
-    impl Recoverable for TaskError {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Archive(_) | Self::Bincode(_) | Self::ReadTxn(_) => true,
-            }
-        }
-    }
-
-    impl From<crate::archive::Error> for TaskError {
-        fn from(err: crate::archive::Error) -> Self {
-            Self::Archive(Box::new(err))
-        }
-    }
-
-    #[derive(Debug, Error)]
-    pub enum Error {
-        #[error("Failed to execute task to completion")]
-        Join(#[from] tokio::task::JoinError),
-        #[error(transparent)]
-        Task(#[from] TaskError),
-    }
-
-    impl Recoverable for Error {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::Join(_) => true,
-                Self::Task(err) => err.may_reconnect(),
-            }
-        }
-    }
-}
-
-pub mod mailbox {
-    use crate::net::peer::error::Recoverable;
-
-    #[derive(thiserror::Error, Debug)]
-    pub enum Error {
-        #[error("Blocking task error")]
-        BlockingTask(#[from] super::blocking_task::Error),
-        #[error("Failed to generate response")]
-        ForwardResponse(#[from] super::forward_response::Error),
-        #[error("Heartbeat timeout")]
-        HeartbeatTimeout,
-        #[error("Failed to send response")]
-        JoinSendResponse(#[source] tokio::task::JoinError),
-        #[error(transparent)]
-        ReceiveRequest(#[from] super::connection::ReceiveRequest),
-        #[error(transparent)]
-        RequestQueue(#[from] super::request_queue::Error),
-        #[error(transparent)]
-        SendResponse(#[from] super::connection::SendResponse),
-    }
-
-    impl Recoverable for Error {
-        fn may_reconnect(&self) -> bool {
-            match self {
-                Self::HeartbeatTimeout | Self::JoinSendResponse(_) => true,
-                Self::BlockingTask(err) => err.may_reconnect(),
-                Self::ForwardResponse(err) => err.may_reconnect(),
-                Self::ReceiveRequest(err) => err.may_reconnect(),
-                Self::RequestQueue(err) => err.may_reconnect(),
-                Self::SendResponse(err) => err.may_reconnect(),
-            }
-        }
-    }
+#[derive(Debug, Error)]
+pub enum Receive {
+    #[error("received incorrect magic: {}", const_hex::encode(.0))]
+    BadMagic(crate::net::peer::message::MagicBytes),
+    #[error("connection error")]
+    Connection(#[from] quinn::ConnectionError),
+    #[error("failed to deserialize message")]
+    DeserializeMessage(#[source] bincode::Error),
+    #[error("failed to read magic bytes")]
+    ReadMagic(#[source] quinn::ReadExactError),
+    #[error("read to end error")]
+    ReadToEnd(#[from] quinn::ReadToEndError),
+    #[error("timed out")]
+    Timeout,
 }
 
 #[derive(Debug, Error)]
 #[must_use]
 pub enum Error {
-    #[error("archive error")]
-    Archive(#[from] crate::archive::Error),
+    #[error("blockchain error")]
+    Chain(#[from] Box<chain::Error>),
     #[error("connection error")]
     Connection(#[from] quinn::ConnectionError),
-    #[error("Database env error")]
-    DbEnv(#[from] sneed::env::Error),
+    #[error("Heartbeat timeout")]
+    HeartbeatTimeout,
     #[error(
         "peer version {version} is older than the minimum compatible version {}",
         crate::net::peer::MIN_PEER_VERSION
     )]
-    IncompatibleVersion { version: crate::types::Version },
-    #[error(transparent)]
-    Mailbox(#[from] mailbox::Error),
-    #[error("missing peer state for id {0}")]
-    MissingPeerState(PeerStateId),
-    #[error(transparent)]
-    ReceiveResponse(#[from] connection::ReceiveResponse),
-    #[error("Failed to push blocking task")]
-    SendBlockingTask,
-    #[error(transparent)]
-    SendHeartbeat(#[from] request_queue::SendHeartbeat),
-    #[error("Failed to push info message")]
-    SendInfo,
-    #[error(transparent)]
-    SendRequest(#[from] request_queue::SendRequest),
-    #[error(transparent)]
-    SendResponse(#[from] connection::SendResponse),
-    #[error("state error")]
-    State(#[from] Box<crate::state::Error>),
-    #[error("failed to validate tx ({txid})")]
-    ValidateTransaction {
-        source: state::ValidateTransaction,
-        txid: Txid,
-    },
+    IncompatibleVersion { version: Version },
+    #[error("Failed to execute task to completion")]
+    Join(#[from] tokio::task::JoinError),
+    #[error("peer sent more than the maximum number of block hashes")]
+    LocatorTooLong,
+    #[error("failed to receive message from peer")]
+    Receive(#[from] Receive),
+    #[error("failed to send message to peer")]
+    Send(#[from] Send),
+    #[error("peer sent a response that does not match the request")]
+    UnexpectedResponse,
 }
 
-impl From<crate::state::Error> for Error {
-    fn from(err: crate::state::Error) -> Self {
-        Self::State(Box::new(err))
+impl From<chain::Error> for Error {
+    fn from(err: chain::Error) -> Self {
+        Self::Chain(Box::new(err))
     }
 }
 
-impl Recoverable for Error {
-    fn may_reconnect(&self) -> bool {
+fn may_reconnect_after(err: &quinn::ConnectionError) -> bool {
+    match err {
+        quinn::ConnectionError::ApplicationClosed(_)
+        | quinn::ConnectionError::CidsExhausted
+        | quinn::ConnectionError::ConnectionClosed(_)
+        | quinn::ConnectionError::LocallyClosed
+        | quinn::ConnectionError::Reset
+        | quinn::ConnectionError::TimedOut => true,
+        quinn::ConnectionError::TransportError(_)
+        | quinn::ConnectionError::VersionMismatch => false,
+    }
+}
+
+impl Error {
+    /// Whether the error is potentially recoverable by reconnecting.
+    /// Does not imply anything regarding error fatality.
+    pub fn may_reconnect(&self) -> bool {
         match self {
-            Self::Archive(_)
-            | Self::DbEnv(_)
-            | Self::MissingPeerState(_)
-            | Self::SendBlockingTask
-            | Self::SendInfo
-            | Self::State(_)
-            | Self::ValidateTransaction { .. } => true,
-            Self::Connection(err) => err.may_reconnect(),
-            Self::IncompatibleVersion { .. } => false,
-            Self::Mailbox(err) => err.may_reconnect(),
-            Self::ReceiveResponse(err) => err.may_reconnect(),
-            Self::SendHeartbeat(err) => err.may_reconnect(),
-            Self::SendRequest(err) => err.may_reconnect(),
-            Self::SendResponse(err) => err.may_reconnect(),
+            Self::Chain(err) => !err.is_peer_fault(),
+            Self::Connection(err)
+            | Self::Send(Send::Connection(err))
+            | Self::Receive(Receive::Connection(err)) => {
+                may_reconnect_after(err)
+            }
+            Self::HeartbeatTimeout
+            | Self::Join(_)
+            | Self::Receive(
+                Receive::ReadMagic(_)
+                | Receive::ReadToEnd(_)
+                | Receive::Timeout,
+            )
+            | Self::Send(_) => true,
+            Self::IncompatibleVersion { .. }
+            | Self::LocatorTooLong
+            | Self::Receive(
+                Receive::BadMagic(_) | Receive::DeserializeMessage(_),
+            )
+            | Self::UnexpectedResponse => false,
+        }
+    }
+
+    /// The error, if this node cannot continue
+    pub fn into_fatal(self) -> Result<Box<chain::Error>, Self> {
+        match self {
+            Self::Chain(err) if err.is_fatal() => Ok(err),
+            err => Err(err),
         }
     }
 }

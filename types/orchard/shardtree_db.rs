@@ -181,7 +181,7 @@ impl Serialize for Tree {
 
 /// Serde wrapper for [`Position`].
 /// Uses big-endian encoding, so that positions are sorted when used as DB keys
-#[derive(Debug, TransparentWrapper)]
+#[derive(Clone, Copy, Debug, TransparentWrapper)]
 #[repr(transparent)]
 pub struct PositionWrapper(pub incrementalmerkletree::Position);
 
@@ -495,6 +495,8 @@ pub enum StoreError {
     LptFromParts {
         address: incrementalmerkletree::Address,
     },
+    #[error("Retained checkpoints are not supported")]
+    RetainedCheckpointsUnsupported,
     #[error("Cannot modify checkpoint position")]
     UpdateCheckpointPosition,
 }
@@ -1099,6 +1101,26 @@ impl<'a, Tag> shardtree::store::ShardStore for ShardTreeStore<'a, Tag> {
             self.db.checkpoint_seq_to_tip.delete(rwtxn, &seq)?;
             Ok(())
         })
+    }
+
+    fn add_retained_checkpoint(
+        &mut self,
+        _checkpoint_id: Self::CheckpointId,
+    ) -> Result<(), Self::Error> {
+        Err(StoreError::RetainedCheckpointsUnsupported)
+    }
+
+    fn remove_retained_checkpoint(
+        &mut self,
+        _checkpoint_id: &Self::CheckpointId,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn retained_checkpoints(
+        &self,
+    ) -> Result<BTreeSet<Self::CheckpointId>, Self::Error> {
+        Ok(BTreeSet::new())
     }
 
     fn truncate_checkpoints_retaining(

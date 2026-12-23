@@ -1,3 +1,5 @@
+//! Connections to peers
+
 use std::{
     net::SocketAddr,
     num::NonZeroUsize,
@@ -7,115 +9,41 @@ use std::{
     },
 };
 
-use bitcoin::Work;
-use borsh::BorshSerialize;
 use futures::channel::mpsc;
 use quinn::{RecvStream, SendStream};
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-use tokio::{spawn, task::JoinHandle, time::Duration};
+use serde::Serialize;
+use tokio::{
+    spawn,
+    sync::Semaphore,
+    task::JoinHandle,
+    time::{Duration, timeout},
+};
 
 use crate::{
-    archive::Archive,
-    state::State,
+    chain::Chain,
     types::{
-        AuthorizedTransaction, Hash, Tip, Version,
-        authorization::BatchVerificationContext,
-        hash,
+        Transaction, Version,
         net::{PeerConnectionStatus, ResolvedPeerAddress},
     },
     util::ErrorChain,
 };
 
-mod channel_pool;
-pub(crate) mod error;
-pub(crate) mod mailbox;
+pub mod error;
 pub mod message;
-mod request_queue;
 mod task;
 
 pub use error::Error as ConnectionError;
-pub use mailbox::InternalMessage;
-use message::{Heartbeat, RequestMessage, RequestMessageRef};
-pub use message::{Request, ResponseMessage};
+use message::{Request, Response};
 use task::ConnectionTask;
-
-#[derive(Debug, Error)]
-pub enum BanReason {
-    #[error(
-        "BMM verification failed for block hash {} at {}",
-        .0.block_hash,
-        .0.main_block_hash
-    )]
-    BmmVerificationFailed(Tip),
-    #[error(
-        "Incorrect total work for block {} at {}: {total_work}",
-        tip.block_hash,
-        tip.main_block_hash
-    )]
-    IncorrectTotalWork { tip: Tip, total_work: Work },
-}
-
-fn borsh_serialize_work<W>(work: &Work, writer: &mut W) -> borsh::io::Result<()>
-where
-    W: borsh::io::Write,
-{
-    borsh::BorshSerialize::serialize(&work.to_le_bytes(), writer)
-}
-
-#[derive(BorshSerialize, Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct TipInfo {
-    block_height: u32,
-    tip: Tip,
-    #[borsh(serialize_with = "borsh_serialize_work")]
-    total_work: Work,
-}
-
-#[derive(BorshSerialize, Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct PeerState {
-    tip_info: Option<TipInfo>,
-    version: Version,
-}
+pub(in crate::net) use task::sync_permits;
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.19.0 changed consensus (withdrawal bundle output order, and so
-/// M6IDs), so chains from older peers do not validate.
+/// 0.20.0 replaced the whole blockchain.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 19,
+    minor: 20,
     patch: 0,
 };
-
-/// Unique identifier for a peer state
-#[derive(Clone, Copy, Eq, Hash, PartialEq)]
-#[repr(transparent)]
-pub struct PeerStateId(Hash);
-
-impl From<&PeerState> for PeerStateId {
-    fn from(peer_state: &PeerState) -> Self {
-        Self(hash(peer_state))
-    }
-}
-
-impl std::fmt::Debug for PeerStateId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const_hex::encode(self.0).fmt(f)
-    }
-}
-
-impl std::fmt::Display for PeerStateId {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        const_hex::encode(self.0).fmt(f)
-    }
-}
-
-type ResponseResult =
-    Result<ResponseMessage, error::connection::ReceiveResponse>;
-
-pub struct PeerResponseItem {
-    pub request: Request,
-    pub response: ResponseResult,
-}
 
 /// Info to send to the net task / node
 #[must_use]
@@ -125,15 +53,14 @@ pub enum Info {
         err: ConnectionError,
         resolved_peer_addr: ResolvedPeerAddress,
     },
-    /// Need Mainchain ancestors for the specified tip
-    NeedMainchainAncestors {
-        main_hash: bitcoin::BlockHash,
-        peer_state_id: PeerStateId,
-    },
-    /// New tip ready (body and header exist in archive, BMM verified)
-    NewTipReady(Tip),
-    NewTransaction(Box<AuthorizedTransaction>),
-    Response(Box<(ResponseMessage, Request)>),
+    /// The peer sent a transaction that was added to the mempool
+    NewTransaction(Box<Transaction>),
+}
+
+/// Message from the net task / node to a connection task
+#[derive(Clone, Debug)]
+pub enum InternalMessage {
+    PushTransaction(Box<Transaction>),
 }
 
 #[derive(Clone)]
@@ -143,12 +70,14 @@ pub struct Connection {
 }
 
 impl Connection {
-    // 100KB limit for reading requests (tx size could be ~100KB)
-    pub const READ_REQUEST_LIMIT: usize = 100 * 1024;
+    /// Limit for reading requests. The largest requests are transactions with
+    /// many spends, which take about 3KB each.
+    pub const READ_REQUEST_LIMIT: usize = 1024 * 1024;
 
     pub const HEARTBEAT_SEND_INTERVAL: Duration = Duration::from_secs(1);
 
-    pub const HEARTBEAT_TIMEOUT_INTERVAL: Duration = Duration::from_secs(5);
+    /// Allows for a busy peer, or a connection that is transferring blocks
+    pub const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(30);
 
     pub const MIN_READ_RESPONSE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -202,181 +131,111 @@ impl Connection {
         })
     }
 
-    async fn receive_request(
+    /// Read a message, including the magic bytes that precede it
+    async fn receive_message<T>(
         &self,
-    ) -> Result<(RequestMessage, SendStream), error::connection::ReceiveRequest>
+        recv: &mut RecvStream,
+        limit: usize,
+    ) -> Result<T, error::Receive>
+    where
+        T: serde::de::DeserializeOwned,
     {
-        let (tx, mut rx) = self.inner.accept_bi().await?;
-        tracing::trace!(recv_id = %rx.id(), "Receiving request");
         let mut magic_bytes = [0u8; message::MAGIC_BYTES_LEN];
-        rx.read_exact(&mut magic_bytes)
+        recv.read_exact(&mut magic_bytes)
             .await
-            .map_err(error::connection::Receive::ReadMagic)?;
+            .map_err(error::Receive::ReadMagic)?;
         if magic_bytes != self.magic_bytes {
-            return Err(
-                error::connection::Receive::BadMagic(magic_bytes).into()
-            );
+            return Err(error::Receive::BadMagic(magic_bytes));
         }
-        let msg_bytes = rx.read_to_end(Connection::READ_REQUEST_LIMIT).await?;
-        let msg: RequestMessage = bincode::deserialize(&msg_bytes)
-            .map_err(error::connection::Receive::DeserializeMessage)?;
-        tracing::trace!(
-            recv_id = %rx.id(),
-            ?msg,
-            "Received request"
-        );
-        Ok((msg, tx))
+        let msg_bytes = recv.read_to_end(limit).await?;
+        bincode::deserialize(&msg_bytes)
+            .map_err(error::Receive::DeserializeMessage)
     }
 
-    async fn send_heartbeat(
+    async fn send_message<T>(
         &self,
-        heartbeat: &Heartbeat,
-    ) -> Result<(), error::connection::SendHeartbeat> {
-        let (mut send, _recv) = self.inner.open_bi().await?;
-        tracing::trace!(
-            heartbeat = ?heartbeat,
-            send_id = %send.id(),
-            "Sending heartbeat"
-        );
-        let message = RequestMessageRef::from(heartbeat);
+        send: &mut SendStream,
+        message: &T,
+    ) -> Result<(), error::Send>
+    where
+        T: Serialize,
+    {
         let mut message_buf = self.magic_bytes.to_vec();
-        bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &message)
-            .map_err(error::connection::Send::SerializeMessage)?;
-        send.write_all(&message_buf).await.map_err(|err| {
-            error::connection::Send::Write {
-                stream_id: send.id(),
-                source: err,
-            }
-        })?;
+        bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, message)
+            .map_err(error::Send::SerializeMessage)?;
+        send.write_all(&message_buf).await?;
         send.finish()?;
         Ok(())
     }
 
-    async fn receive_response(
-        expected_magic_bytes: message::MagicBytes,
-        mut recv: RecvStream,
-        read_response_limit: NonZeroUsize,
-    ) -> ResponseResult {
-        tracing::trace!(recv_id = %recv.id(), "Receiving response");
-        let mut magic_bytes = [0u8; message::MAGIC_BYTES_LEN];
-        recv.read_exact(&mut magic_bytes)
-            .await
-            .map_err(error::connection::Receive::ReadMagic)?;
-        if magic_bytes != expected_magic_bytes {
-            return Err(
-                error::connection::Receive::BadMagic(magic_bytes).into()
-            );
-        }
-        let response_bytes =
-            recv.read_to_end(read_response_limit.get()).await?;
-        let response: ResponseMessage =
-            bincode::deserialize(&response_bytes)
-                .map_err(error::connection::Receive::DeserializeMessage)?;
-        tracing::trace!(
-            recv_id = %recv.id(),
-            ?response,
-            "Received response"
-        );
-        Ok(response)
+    async fn receive_request(
+        &self,
+    ) -> Result<(Request, SendStream), error::Receive> {
+        let (send, mut recv) = self.inner.accept_bi().await?;
+        let limit = Self::READ_REQUEST_LIMIT;
+        // A peer must not be able to stall us by never finishing a request
+        let request = timeout(
+            Self::response_read_timeout(NonZeroUsize::new(limit).unwrap()),
+            self.receive_message(&mut recv, limit),
+        )
+        .await
+        .map_err(|_elapsed| error::Receive::Timeout)??;
+        Ok((request, send))
     }
 
+    /// Send a request, and wait for the response, if there is one
     async fn send_request(
         &self,
         request: &Request,
-    ) -> Result<ResponseResult, error::connection::SendRequest> {
-        let read_response_limit = request.read_response_limit();
-        let (mut send, recv) = self.inner.open_bi().await?;
-        tracing::trace!(
-            request = ?request,
-            send_id = %send.id(),
-            "Sending request"
-        );
-        let message = RequestMessageRef::from(request);
-        let mut message_buf = self.magic_bytes.to_vec();
-        bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &message)
-            .map_err(error::connection::Send::SerializeMessage)?;
-        send.write_all(&message_buf).await.map_err(|err| {
-            error::connection::Send::Write {
-                stream_id: send.id(),
-                source: err,
-            }
-        })?;
-        send.finish()?;
+    ) -> Result<Option<Response>, ConnectionError> {
+        let send = async {
+            let (mut send, recv) = self.inner.open_bi().await?;
+            self.send_message(&mut send, request).await?;
+            Ok::<_, error::Send>(recv)
+        };
+        let limit = NonZeroUsize::new(Self::READ_REQUEST_LIMIT).unwrap();
+        let mut recv = timeout(Self::response_read_timeout(limit), send)
+            .await
+            .map_err(|_elapsed| error::Send::Timeout)??;
+        let Some(limit) = request.read_response_limit() else {
+            return Ok(None);
+        };
         // Bound the wait for a response so an unresponsive peer that holds the
-        // bi-stream open cannot pin the outbound request channel indefinitely.
-        // The timeout scales with the maximum response size, so a large (up to
-        // 10MB) block response on a slow or congested link is not aborted.
-        let response = match tokio::time::timeout(
-            Self::response_read_timeout(read_response_limit),
-            Self::receive_response(self.magic_bytes, recv, read_response_limit),
+        // bi-stream open cannot stall us indefinitely. The timeout scales with
+        // the maximum response size, so a large response on a slow or
+        // congested link is not aborted.
+        let response = timeout(
+            Self::response_read_timeout(limit),
+            self.receive_message(&mut recv, limit.get() + 4),
         )
         .await
-        {
-            Ok(response) => response,
-            Err(_elapsed) => Err(error::connection::Receive::Timeout.into()),
-        };
-        Ok(response)
-    }
-
-    // Send a pre-serialized response, where the response does not include
-    // magic bytes
-    async fn send_serialized_response(
-        magic_bytes: message::MagicBytes,
-        mut response_tx: SendStream,
-        serialized_response: &[u8],
-    ) -> Result<(), error::connection::SendResponse> {
-        tracing::trace!(
-            send_id = %response_tx.id(),
-            "Sending response"
-        );
-        async {
-            response_tx.write_all(&magic_bytes).await?;
-            response_tx.write_all(serialized_response).await
-        }
-        .await
-        .map_err(|err| {
-            {
-                error::connection::Send::Write {
-                    stream_id: response_tx.id(),
-                    source: err,
-                }
-            }
-            .into()
-        })
+        .map_err(|_elapsed| error::Receive::Timeout)??;
+        Ok(Some(response))
     }
 
     async fn send_response(
-        magic_bytes: message::MagicBytes,
+        &self,
         mut response_tx: SendStream,
-        response: ResponseMessage,
-    ) -> Result<(), error::connection::SendResponse> {
-        tracing::trace!(
-            ?response,
-            send_id = %response_tx.id(),
-            "Sending response"
-        );
-        let mut message_buf = magic_bytes.to_vec();
-        bincode::serialize_into::<&mut Vec<_>, _>(&mut message_buf, &response)
-            .map_err(error::connection::Send::SerializeMessage)?;
-        response_tx.write_all(&message_buf).await.map_err(|err| {
-            {
-                error::connection::Send::Write {
-                    stream_id: response_tx.id(),
-                    source: err,
-                }
-            }
-            .into()
-        })
+        response: &Response,
+    ) -> Result<(), error::Send> {
+        let limit =
+            NonZeroUsize::new(3 * crate::consensus::MAX_BODY_SIZE).unwrap();
+        timeout(
+            Self::response_read_timeout(limit),
+            self.send_message(&mut response_tx, response),
+        )
+        .await
+        .map_err(|_elapsed| error::Send::Timeout)?
     }
 }
 
+#[derive(Clone)]
 pub struct ConnectionContext {
-    pub env: sneed::Env<heed::WithoutTls>,
-    pub archive: Archive,
-    pub batch_verification_ctxt: BatchVerificationContext,
+    pub chain: Chain,
     pub magic_bytes: message::MagicBytes,
     pub resolved_address: ResolvedPeerAddress,
-    pub state: State,
+    /// Limits the number of peers that provide blocks at the same time
+    pub sync_permits: Arc<Semaphore>,
 }
 
 /// Used to make `bool` representation explicit and unique
@@ -479,8 +338,7 @@ pub fn handle(
     let addr = connection.addr();
 
     let (info_tx, info_rx) = mpsc::unbounded();
-    let (mailbox_tx, mailbox_rx) = mailbox::new();
-    let internal_message_tx = mailbox_tx.internal_message_tx.clone();
+    let (internal_message_tx, internal_message_rx) = mpsc::unbounded();
     let received_msg_successfully = Arc::new(AtomicBool::new(false));
     let resolved_addr = ctxt.resolved_address.clone();
     let connection_task = {
@@ -491,8 +349,7 @@ pub fn handle(
                 connection,
                 ctxt,
                 info_tx,
-                mailbox_rx,
-                mailbox_tx,
+                internal_message_rx,
                 received_msg_successfully,
             };
             connection_task.run().await
@@ -537,8 +394,7 @@ pub fn connect(
     let status = Arc::new(AtomicStatus::from(connection_status));
     let received_msg_successfully = Arc::new(AtomicBool::new(false));
     let (info_tx, info_rx) = mpsc::unbounded();
-    let (mailbox_tx, mailbox_rx) = mailbox::new();
-    let internal_message_tx = mailbox_tx.internal_message_tx.clone();
+    let (internal_message_tx, internal_message_rx) = mpsc::unbounded();
     let resolved_address = ctxt.resolved_address.clone();
     let connection_task = {
         let received_msg_successfully = received_msg_successfully.clone();
@@ -557,8 +413,7 @@ pub fn connect(
                 connection,
                 ctxt,
                 info_tx,
-                mailbox_rx,
-                mailbox_tx,
+                internal_message_rx,
                 received_msg_successfully,
             };
             connection_task.run().await
@@ -590,57 +445,23 @@ pub fn connect(
 
 #[cfg(test)]
 mod tests {
-    use std::{collections::HashSet, num::NonZeroUsize, time::Duration};
+    use std::num::NonZeroUsize;
 
-    use super::Connection;
-    use crate::{
-        net::peer::message::{GetBlockRequest, GetHeadersRequest},
-        types::BlockHash,
-    };
+    use super::{Connection, message::Request};
 
-    /// A large (up to 10MB) block response must be granted substantially more
-    /// time than the heartbeat timeout, so that a slow but steadily-progressing
-    /// response over a congested link is not spuriously aborted (which would
-    /// stall IBD).
+    /// A large response must be granted substantially more time than the
+    /// heartbeat timeout, so that a slow but steadily-progressing response
+    /// over a congested link is not spuriously aborted (which would stall
+    /// IBD).
     #[test]
     fn large_response_read_timeout_leaves_headroom() {
-        let get_block = GetBlockRequest {
-            block_hash: BlockHash([0u8; 32]),
-            descendant_tip: None,
-            ancestor: None,
-            peer_state_id: None,
+        let request = Request::GetBlocks {
+            locator: Vec::new(),
         };
-        let timeout =
-            Connection::response_read_timeout(get_block.read_response_limit());
-        assert!(
-            timeout > Connection::HEARTBEAT_TIMEOUT_INTERVAL,
-            "10MB block response timeout {timeout:?} must exceed the heartbeat \
-             timeout {:?}",
-            Connection::HEARTBEAT_TIMEOUT_INTERVAL,
+        let timeout = Connection::response_read_timeout(
+            request.read_response_limit().unwrap(),
         );
-    }
-
-    /// The height attached to a `GetHeaders` request originates from a peer
-    /// heartbeat, so an absurd height must not be able to inflate the read
-    /// budget (and with it, the response read timeout) without bound.
-    #[test]
-    fn get_headers_read_response_limit_is_bounded() {
-        let get_headers = GetHeadersRequest {
-            start: HashSet::new(),
-            end: BlockHash([0u8; 32]),
-            height: Some(u32::MAX),
-            peer_state_id: None,
-        };
-        let limit = get_headers.read_response_limit();
-        assert!(
-            limit.get() <= 64 * 1024 * 1024,
-            "GetHeaders read limit {limit} must stay bounded",
-        );
-        let timeout = Connection::response_read_timeout(limit);
-        assert!(
-            timeout <= Duration::from_secs(60 * 60),
-            "GetHeaders response read timeout {timeout:?} must stay bounded",
-        );
+        assert!(timeout > Connection::HEARTBEAT_TIMEOUT);
     }
 
     /// A tiny response is still bounded, but never below the base allowance

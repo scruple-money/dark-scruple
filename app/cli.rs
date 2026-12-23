@@ -7,7 +7,10 @@ use std::{
 };
 
 use clap::{Arg, Parser};
-use thunder_orchard::types::{Network, THIS_SIDECHAIN};
+use thunder_orchard::{
+    mainchain, miner,
+    types::{Network, ScrupleAddress, net::DEFAULT_PORT},
+};
 
 use crate::util::saturating_pred_level;
 
@@ -20,11 +23,11 @@ pub struct Config {
     pub log_dir: Option<PathBuf>,
     pub log_level: tracing::Level,
     pub log_level_file: tracing::Level, // Level for logs that get written to file
-    pub mainchain_grpc_url: url::Url,
-    pub mainchain_grpc_ca_cert: Option<PathBuf>,
+    pub main_chain: mainchain::Config,
+    pub mine: bool,
+    pub miner: miner::Config,
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
-    pub network: Network,
     pub network_magic_override:
         Option<thunder_orchard::net::peer_message::MagicBytes>,
     pub private_rpc_addr: SocketAddr,
@@ -44,11 +47,11 @@ impl Config {
             log_dir,
             log_level,
             log_level_file,
-            mainchain_grpc_url,
-            mainchain_grpc_ca_cert,
+            main_chain,
+            mine,
+            miner,
             mnemonic_seed_phrase_path,
             net_addr,
-            network,
             network_magic_override,
             private_rpc_addr,
             rpc_addr,
@@ -71,13 +74,12 @@ impl Config {
             ),
             %log_level,
             %log_level_file,
-            %mainchain_grpc_url,
-            mainchain_grpc_ca_cert = mainchain_grpc_ca_cert.as_ref()
-                .map(|path| tracing::field::display(path.display())),
+            ?main_chain,
+            %mine,
+            ?miner,
             mnemonic_seed_phrase_path = mnemonic_seed_phrase_path.as_ref()
                 .map(|path| tracing::field::display(path.display())),
             %net_addr,
-            %network,
             network_magic_override = network_magic_override.map(|magic|
                 tracing::field::display(const_hex::encode(magic))
             ),
@@ -106,10 +108,9 @@ static DEFAULT_DATA_DIR: LazyLock<Option<PathBuf>> =
     });
 
 const DEFAULT_NET_ADDR: SocketAddr =
-    ipv4_socket_addr([0, 0, 0, 0], 4000 + THIS_SIDECHAIN as u16);
+    ipv4_socket_addr([0, 0, 0, 0], DEFAULT_PORT);
 
-const DEFAULT_RPC_ADDR: SocketAddr =
-    ipv4_socket_addr([127, 0, 0, 1], 6000 + THIS_SIDECHAIN as u16);
+const DEFAULT_RPC_ADDR: SocketAddr = ipv4_socket_addr([127, 0, 0, 1], 6098);
 
 /// Implement arg manually so that there is only a default if we can resolve
 /// the default data dir
@@ -184,8 +185,7 @@ fn parse_network_magic(s: &str) -> Result<[u8; 4], const_hex::FromHexError> {
 #[command(author, version, about, long_about = None)]
 pub(super) struct Cli {
     /// Additional peers to dial on startup, as `host:port`. May be given
-    /// more than once, and is dialed in addition to the network's built-in
-    /// seed peers.
+    /// more than once. Peers are remembered after connecting to them once.
     #[arg(long = "add-peer")]
     add_peers: Vec<thunder_orchard::types::net::PeerAddress>,
     /// Data directory for storing blockchain data.
@@ -212,15 +212,20 @@ pub(super) struct Cli {
     #[arg(default_value_t = tracing::Level::DEBUG, long)]
     log_level: tracing::Level,
 
-    /// Connect to mainchain node gRPC server running at this URL.
-    /// `https` URLs are verified against the Mozilla root certificates.
-    #[arg(default_value = "http://localhost:50051", long)]
-    mainchain_grpc_url: url::Url,
-
-    /// Also trust this CA certificate (PEM) for an `https` mainchain gRPC
-    /// URL, eg. for a mainchain node with a private CA
+    /// Merge-mine this chain with scruple. Mining can also be started later.
     #[arg(long)]
-    mainchain_grpc_ca_cert: Option<PathBuf>,
+    mine: bool,
+    /// Limit the number of hashes per second when mining
+    #[arg(long)]
+    mine_hashes_per_sec: Option<u64>,
+    /// Scruple address that receives scruple block rewards when mining.
+    /// By default, they are paid to a key that is stored in the wallet
+    /// directory.
+    #[arg(long)]
+    mine_scruple_payout: Option<ScrupleAddress>,
+    /// Do not vote on withdrawal bundles when mining
+    #[arg(long)]
+    mine_without_voting: bool,
 
     /// Path to a mnemonic seed phrase
     #[arg(long)]
@@ -244,6 +249,22 @@ pub(super) struct Cli {
     /// This option can be specified multiple times.
     #[arg(long = "server-name")]
     server_names: Vec<String>,
+    /// Data directory of the scruple node, which contains the RPC cookie.
+    /// Defaults to scruple's default data directory.
+    #[arg(long)]
+    scruple_datadir: Option<PathBuf>,
+    /// Socket address of the scruple node's RPC server.
+    /// Defaults to scruple's default port for the network, on localhost.
+    #[arg(long)]
+    scruple_rpc_addr: Option<SocketAddr>,
+    /// Scruple drivechain slot that this chain uses
+    #[arg(
+        long,
+        default_value_t = 0,
+        value_parser = clap::value_parser!(u8)
+            .range(0..scruple::drivechain::SLOTS as i64),
+    )]
+    slot: u8,
     /// Data directory for storing wallet data
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
@@ -273,13 +294,22 @@ impl Cli {
             saturating_pred_level(self.log_level)
         };
         let wallet_dir = self.wallet_dir.unwrap_or_else(|| datadir.clone());
-        if self.mainchain_grpc_ca_cert.is_some()
-            && self.mainchain_grpc_url.scheme() != "https"
-        {
-            anyhow::bail!(
-                "--mainchain-grpc-ca-cert needs an https --mainchain-grpc-url"
-            );
-        }
+        let main_chain = mainchain::Config {
+            rpc_addr: match self.scruple_rpc_addr {
+                Some(rpc_addr) => rpc_addr.to_string(),
+                None => match self.network {
+                    Network::Devnet | Network::Mainnet => "127.0.0.1:18332",
+                    Network::Testnet => "127.0.0.1:28332",
+                }
+                .to_owned(),
+            },
+            data_dir: match self.scruple_datadir {
+                Some(data_dir) => data_dir,
+                None => scruple::paths::default_data_dir(self.network.into()),
+            },
+            network: self.network,
+            slot: self.slot,
+        };
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
             datadir,
@@ -287,11 +317,15 @@ impl Cli {
             log_dir,
             log_level,
             log_level_file: self.log_level_file,
-            mainchain_grpc_url: self.mainchain_grpc_url,
-            mainchain_grpc_ca_cert: self.mainchain_grpc_ca_cert,
+            main_chain,
+            mine: self.mine,
+            miner: miner::Config {
+                hashes_per_sec: self.mine_hashes_per_sec,
+                scruple_payout: self.mine_scruple_payout,
+                vote: !self.mine_without_voting,
+            },
             mnemonic_seed_phrase_path: self.mnemonic_seed_phrase_path,
             net_addr: self.net_addr,
-            network: self.network,
             network_magic_override: self.network_magic,
             private_rpc_addr: self.private_rpc_addr,
             rpc_addr: self.rpc_addr,

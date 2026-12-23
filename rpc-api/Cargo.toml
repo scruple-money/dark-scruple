@@ -7,7 +7,6 @@ publish.workspace = true
 version.workspace = true
 
 [dependencies]
-bitcoin = { workspace = true, features = ["serde"] }
 const-hex = { workspace = true, features = ["serde"] }
 jsonrpsee = { workspace = true, features = ["client", "macros", "server"] }
 l2l-openapi = { workspace = true }

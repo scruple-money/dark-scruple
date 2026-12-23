@@ -1,16 +1,20 @@
-use std::{collections::HashSet, net::SocketAddr};
+use std::net::SocketAddr;
 
-use bitcoin::Amount;
 use jsonrpsee::{
     core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
     server::Server,
     types::ErrorObject,
 };
-use thunder_orchard::types::{
-    Block, M6id, PointedOutput, ShieldedAddress, SpentOutput,
-    TransparentAddress, Txid, WithdrawalBundle,
-    net::{Peer, PeerAddress},
-    wallet::{Balance, CoinSelectionHeights, TransparentTransferDests},
+use thunder_orchard::{
+    chain,
+    types::{
+        Amount, Block, BlockHash, DepositAddress, MainBlockHash,
+        PendingWithdrawal, ScrupleAddress, ShieldedAddress, Transaction, Txid,
+        Withdrawal,
+        net::{Peer, PeerAddress},
+        wallet::{Balance, ScrupleOutput},
+    },
+    wallet::{self, MEMO_SIZE, Payment},
 };
 use thunder_orchard_app_rpc_api::{
     self as rpc_api, typewit::const_marker::Bool,
@@ -35,6 +39,24 @@ where
 {
     let error = anyhow::Error::from(error);
     custom_err_msg(format!("{error:#}"))
+}
+
+/// Encode a text memo
+pub fn encode_memo(memo: &str) -> anyhow::Result<[u8; MEMO_SIZE]> {
+    let mut res = [0; MEMO_SIZE];
+    let Some(prefix) = res.get_mut(..memo.len()) else {
+        anyhow::bail!("memo is longer than {MEMO_SIZE} bytes");
+    };
+    prefix.copy_from_slice(memo.as_bytes());
+    Ok(res)
+}
+
+/// Decode a memo, if it is text
+pub fn decode_memo(memo: &[u8]) -> Option<String> {
+    if memo.is_empty() {
+        return None;
+    }
+    std::str::from_utf8(memo).ok().map(str::to_owned)
 }
 
 #[derive(Clone)]
@@ -78,6 +100,32 @@ impl rpc_api::open_api::RpcServer for RpcServerImpl<true> {
     }
 }
 
+impl<const ENABLE_PRIVATE_API: bool> RpcServerImpl<ENABLE_PRIVATE_API> {
+    /// Run a function that takes a while
+    async fn blocking<T, Error, F>(&self, f: F) -> RpcResult<T>
+    where
+        T: Send + 'static,
+        Error: Send + 'static,
+        anyhow::Error: From<Error>,
+        F: FnOnce(App) -> Result<T, Error> + Send + 'static,
+    {
+        let app = self.app.clone();
+        tokio::task::spawn_blocking(move || f(app))
+            .await
+            .map_err(custom_err::<tokio::task::JoinError>)?
+            .map_err(custom_err::<Error>)
+    }
+
+    fn try_get_block(&self, hash: BlockHash) -> RpcResult<Option<Block>> {
+        let chain = self.app.node.chain();
+        let rotxn = chain.env().read_txn().map_err(custom_err)?;
+        chain
+            .archive()
+            .try_get_block(&rotxn, hash)
+            .map_err(custom_err)
+    }
+}
+
 #[async_trait]
 impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
     async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()> {
@@ -100,18 +148,23 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
         }
     }
 
-    async fn invalidate_block(
-        &self,
-        block_hash: thunder_orchard::types::BlockHash,
-    ) -> RpcResult<()> {
-        self.app
-            .node
-            .invalidate_block(block_hash)
-            .map_err(custom_err)
+    async fn invalidate_block(&self, block_hash: BlockHash) -> RpcResult<()> {
+        self.blocking(move |app| app.node.chain().invalidate_block(block_hash))
+            .await
     }
 
     async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()> {
-        self.app.node.remove_from_mempool(txid).map_err(custom_err)
+        self.blocking(move |app| {
+            let chain = app.node.chain();
+            let mut rwtxn =
+                chain.env().write_txn().map_err(chain::Error::from)?;
+            let _: bool = chain
+                .mempool()
+                .delete(&mut rwtxn, txid)
+                .map_err(chain::Error::from)?;
+            rwtxn.commit().map_err(chain::Error::from)
+        })
+        .await
     }
 
     async fn stop(&self) {
@@ -126,22 +179,10 @@ impl<const ENABLE_PRIVATE_API: bool>
 {
     async fn get_block(
         &self,
-        block_hash: thunder_orchard::types::BlockHash,
+        block_hash: BlockHash,
         _verbose: Bool<false>,
-    ) -> RpcResult<
-        Option<<Bool<false> as rpc_api::node::get_block::Verbosity>::Response>,
-    > {
-        let Some(header) = self
-            .app
-            .node
-            .try_get_header(block_hash)
-            .map_err(custom_err)?
-        else {
-            return Ok(None);
-        };
-        let body = self.app.node.get_body(block_hash).map_err(custom_err)?;
-        let block = thunder_orchard::types::Block { header, body };
-        Ok(Some(block))
+    ) -> RpcResult<Option<Block>> {
+        self.try_get_block(block_hash)
     }
 }
 
@@ -152,42 +193,32 @@ impl<const ENABLE_PRIVATE_API: bool>
 {
     async fn get_block(
         &self,
-        block_hash: thunder_orchard::types::BlockHash,
+        block_hash: BlockHash,
         _verbose: Bool<true>,
-    ) -> RpcResult<
-        Option<<Bool<true> as rpc_api::node::get_block::Verbosity>::Response>,
-    > {
-        let Some(header) = self
-            .app
-            .node
-            .try_get_header(block_hash)
-            .map_err(custom_err)?
-        else {
+    ) -> RpcResult<Option<rpc_api::node::get_block::BlockVerbose>> {
+        let Some(block) = self.try_get_block(block_hash)? else {
             return Ok(None);
         };
-        let thunder_orchard::types::Body {
-            coinbase,
-            transactions,
-            authorizations,
-        } = self.app.node.get_body(block_hash).map_err(custom_err)?;
-        let transactions_verbose = transactions
+        let transactions = block
+            .body
+            .transactions
             .into_iter()
             .map(|tx| {
                 Ok(rpc_api::node::TransactionVerbose {
-                    canonical_bytes: tx.canonical_bytes()?,
+                    canonical_bytes: borsh::to_vec(&tx)?,
                     tx,
                 })
             })
             .collect::<std::io::Result<_>>()
             .map_err(custom_err)?;
-        let body = rpc_api::node::get_block::BodyVerbose {
-            coinbase,
-            transactions: transactions_verbose,
-            authorizations,
-        };
-        let block_verbose =
-            rpc_api::node::get_block::BlockVerbose { header, body };
-        Ok(Some(block_verbose))
+        Ok(Some(rpc_api::node::get_block::BlockVerbose {
+            header: block.header,
+            aux_proof: block.aux_proof,
+            body: rpc_api::node::get_block::BodyVerbose {
+                coinbase: block.body.coinbase,
+                transactions,
+            },
+        }))
     }
 }
 
@@ -195,432 +226,212 @@ impl<const ENABLE_PRIVATE_API: bool>
 impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     for RpcServerImpl<ENABLE_PRIVATE_API>
 {
-    async fn connect_block(
-        &self,
-        block: Block,
-        main_block_hash: bitcoin::BlockHash,
-    ) -> RpcResult<bool> {
-        self.app
-            .local_pool
-            .spawn_pinned({
-                let app = self.app.clone();
-                move || async move {
-                    app.connect_block(block, main_block_hash)
-                        .await
-                        .map_err(custom_err)
-                }
-            })
+    async fn get_best_mainchain_block_hash(&self) -> RpcResult<MainBlockHash> {
+        self.blocking(|app| app.node.chain().main_chain().tip())
             .await
-            .unwrap()
-    }
-    async fn get_best_mainchain_block_hash(
-        &self,
-    ) -> RpcResult<Option<bitcoin::BlockHash>> {
-        let Some(sidechain_hash) = ({
-            let rotxn = self.app.node.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::node::Error::from(err))
-            })?;
-            self.app.node.try_get_tip(&rotxn).map_err(custom_err)?
-        }) else {
-            // No sidechain tip, so no best mainchain block hash.
-            return Ok(None);
-        };
-        let block_hash = self
-            .app
-            .node
-            .get_best_main_verification(sidechain_hash)
-            .map_err(custom_err)?;
-        Ok(Some(block_hash))
+            .map(|tip| tip.main_ref.hash)
     }
 
     async fn get_best_sidechain_block_hash(
         &self,
-    ) -> RpcResult<Option<thunder_orchard::types::BlockHash>> {
-        let rotxn = self.app.node.env().read_txn().map_err(|err| {
-            custom_err(thunder_orchard::node::Error::from(err))
-        })?;
-        self.app.node.try_get_tip(&rotxn).map_err(custom_err)
+    ) -> RpcResult<Option<BlockHash>> {
+        self.app.node.try_get_best_hash().map_err(custom_err)
     }
 
     async fn get_block_hash(
         &self,
         height: u32,
-    ) -> RpcResult<Option<thunder_orchard::types::BlockHash>> {
-        self.app.node.try_get_block_hash(height).map_err(custom_err)
-    }
-
-    async fn get_bmm_inclusions(
-        &self,
-        block_hash: thunder_orchard::types::BlockHash,
-    ) -> RpcResult<Vec<bitcoin::BlockHash>> {
-        self.app
-            .node
-            .get_bmm_inclusions(block_hash)
+    ) -> RpcResult<Option<BlockHash>> {
+        let chain = self.app.node.chain();
+        let rotxn = chain.env().read_txn().map_err(custom_err)?;
+        chain
+            .state()
+            .try_get_block_hash(&rotxn, height)
             .map_err(custom_err)
-    }
-
-    async fn get_stxos(
-        &self,
-        addresses: HashSet<TransparentAddress>,
-    ) -> RpcResult<Vec<PointedOutput<SpentOutput>>> {
-        let res = self
-            .app
-            .node
-            .get_stxos_by_addresses(&addresses)
-            .map_err(custom_err)?
-            .into_iter()
-            .map(|(outpoint, output)| PointedOutput { outpoint, output })
-            .collect();
-        Ok(res)
     }
 
     async fn get_transaction(
         &self,
         txid: Txid,
     ) -> RpcResult<Option<rpc_api::node::GetTransactionResponse>> {
-        let res =
-            self.app
-                .node
-                .try_get_transaction(txid)
-                .map_err(custom_err)?
-                .map(|(tx, block_hash)| {
-                    rpc_api::node::GetTransactionResponse { tx, block_hash }
-                });
-        Ok(res)
-    }
-
-    async fn get_utxos(
-        &self,
-        addresses: HashSet<TransparentAddress>,
-    ) -> RpcResult<Vec<PointedOutput>> {
-        let res = self
-            .app
-            .node
-            .get_utxos_by_addresses(&addresses)
+        let chain = self.app.node.chain();
+        let rotxn = chain.env().read_txn().map_err(custom_err)?;
+        if let Some((block_hash, tx_index)) = chain
+            .state()
+            .try_get_tx_inclusion(&rotxn, txid)
             .map_err(custom_err)?
-            .into_iter()
-            .map(|(outpoint, output)| PointedOutput { outpoint, output })
-            .collect();
-        Ok(res)
-    }
-
-    async fn get_withdrawal_bundle(
-        &self,
-        m6id: M6id,
-    ) -> RpcResult<Option<rpc_api::node::GetWithdrawalBundleResponse>> {
-        let Some((bundle_info, bundle_status)) = self
-            .app
-            .node
-            .try_get_withdrawal_bundle(&m6id)
-            .map_err(custom_err)?
-        else {
-            return Ok(None);
-        };
-        let response = rpc_api::node::GetWithdrawalBundleResponse {
-            info: bundle_info,
-            status: bundle_status,
-        };
-        Ok(Some(response))
+        {
+            let body = chain
+                .archive()
+                .get_body(&rotxn, block_hash)
+                .map_err(custom_err)?;
+            let tx = body
+                .transactions
+                .into_iter()
+                .nth(tx_index as usize)
+                .ok_or_else(|| custom_err_msg("missing transaction"))?;
+            return Ok(Some(rpc_api::node::GetTransactionResponse {
+                tx,
+                block_hash: Some(block_hash),
+            }));
+        }
+        let tx = chain.mempool().try_get(&rotxn, txid).map_err(custom_err)?;
+        Ok(tx.map(|tx| rpc_api::node::GetTransactionResponse {
+            tx,
+            block_hash: None,
+        }))
     }
 
     async fn getblockcount(&self) -> RpcResult<u32> {
         let height = self.app.node.try_get_height().map_err(custom_err)?;
-        let block_count = height.map_or(0, |height| height + 1);
-        Ok(block_count)
-    }
-
-    async fn latest_failed_withdrawal_bundle_height(
-        &self,
-    ) -> RpcResult<Option<u32>> {
-        let height = self
-            .app
-            .node
-            .get_latest_failed_withdrawal_bundle_height()
-            .map_err(custom_err)?;
-        Ok(height)
+        Ok(height.map_or(0, |height| height + 1))
     }
 
     async fn list_peers(&self) -> RpcResult<Vec<Peer>> {
-        let peers = self.app.node.get_active_peers();
-        Ok(peers)
+        Ok(self.app.node.get_active_peers())
     }
 
-    async fn list_utxos(&self) -> RpcResult<Vec<PointedOutput>> {
-        let utxos = self.app.node.get_all_utxos().map_err(custom_err)?;
-        let res = utxos
-            .into_iter()
-            .map(|(outpoint, output)| PointedOutput { outpoint, output })
-            .collect();
-        Ok(res)
-    }
-
-    async fn pending_withdrawal_bundle(
+    async fn next_withdrawal_bundle(
         &self,
-    ) -> RpcResult<Option<WithdrawalBundle>> {
-        self.app
-            .node
-            .try_get_pending_withdrawal_bundle()
-            .map_err(custom_err)
+    ) -> RpcResult<Option<rpc_api::node::WithdrawalBundle>> {
+        let bundle = self.blocking(|app| app.next_bundle()).await?;
+        Ok(bundle.map(|bundle| rpc_api::node::WithdrawalBundle {
+            id: const_hex::encode(bundle.id()),
+            total_grains: bundle.total(),
+            withdrawals: bundle
+                .receivers()
+                .iter()
+                .map(|output| Withdrawal {
+                    receiver: ScrupleAddress {
+                        version: output.addr_version,
+                        hash: output.addr_hash,
+                    },
+                    payout: Amount::from_grains(output.amount),
+                })
+                .collect(),
+        }))
     }
 
-    async fn sidechain_wealth_sats(&self) -> RpcResult<u64> {
-        let sidechain_wealth =
-            self.app.node.get_sidechain_wealth().map_err(custom_err)?;
-        Ok(sidechain_wealth.to_sat())
+    async fn pending_withdrawals(&self) -> RpcResult<Vec<PendingWithdrawal>> {
+        self.app.pending_withdrawals().map_err(custom_err)
+    }
+
+    async fn sidechain_wealth(&self) -> RpcResult<u64> {
+        let chain = self.app.node.chain();
+        let rotxn = chain.env().read_txn().map_err(custom_err)?;
+        let value = chain.state().get_pool_value(&rotxn).map_err(custom_err)?;
+        Ok(value.to_grains())
     }
 
     async fn submit_transaction(
         &self,
-        mut transaction: thunder_orchard::types::AuthorizedTransaction,
+        transaction: Transaction,
     ) -> RpcResult<Txid> {
-        let () = self
-            .app
-            .submit_transaction(&mut transaction)
-            .map_err(custom_err)?;
-        Ok(transaction.transaction.txid())
+        self.blocking(move |app| {
+            app.node
+                .submit_transaction(&transaction)
+                .map(|()| transaction.txid())
+        })
+        .await
+    }
+}
+
+fn wallet_note(
+    address: ShieldedAddress,
+    value: Amount,
+    memo: &[u8],
+    height: Option<u32>,
+    origin: wallet::NoteOrigin,
+) -> rpc_api::wallet::WalletNote {
+    use rpc_api::wallet::NoteOrigin;
+    let (address, origin, txid) = match origin {
+        wallet::NoteOrigin::Coinbase(_) => {
+            (Some(address), NoteOrigin::Coinbase, None)
+        }
+        wallet::NoteOrigin::Deposit(_) => (None, NoteOrigin::Deposit, None),
+        wallet::NoteOrigin::Transaction(txid) => {
+            (Some(address), NoteOrigin::Transaction, Some(txid))
+        }
+    };
+    rpc_api::wallet::WalletNote {
+        address,
+        height,
+        memo: decode_memo(memo),
+        origin,
+        txid,
+        value_grains: value.to_grains(),
     }
 }
 
 #[async_trait]
 impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
+    async fn announce_scruple_output(
+        &self,
+        fake_keys: Vec<String>,
+        refund_key: Option<String>,
+    ) -> RpcResult<String> {
+        self.blocking(move |app| {
+            app.announce_output(&fake_keys, refund_key.as_deref())
+        })
+        .await
+    }
+
     async fn balance(&self) -> RpcResult<Balance> {
         self.app.wallet.get_balance().map_err(custom_err)
     }
 
-    async fn create_deposit(
+    async fn create_deposit_output(
         &self,
-        address: TransparentAddress,
-        value_sats: u64,
-        fee_sats: u64,
-    ) -> RpcResult<bitcoin::Txid> {
-        let app = self.app.clone();
-        tokio::task::spawn_blocking(move || {
-            app.deposit_blocking(
-                address,
-                bitcoin::Amount::from_sat(value_sats),
-                bitcoin::Amount::from_sat(fee_sats),
-            )
-            .map_err(custom_err)
+        address: DepositAddress,
+        refund_key: Option<String>,
+    ) -> RpcResult<ScrupleOutput> {
+        self.blocking(move |app| {
+            app.deposit_output(address, refund_key.as_deref())
         })
         .await
-        .unwrap()
     }
 
-    async fn create_shield(
+    async fn create_proposal_output(
         &self,
-        value_sats: u64,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let tx = tokio::task::block_in_place(|| {
-            self.app.wallet.create_shield_transaction(
-                rand::rng(),
-                CoinSelectionHeights {
-                    main_height,
-                    spend_height,
-                },
-                &accumulator,
-                Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-            )
-        })
-        .map_err(custom_err)?;
-        let txid = tx.txid();
-        let tx = self.app.authorize_orchard_bundle(tx).map_err(custom_err)?;
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        refund_key: Option<String>,
+    ) -> RpcResult<Option<ScrupleOutput>> {
+        self.blocking(move |app| app.proposal_output(refund_key.as_deref()))
+            .await
     }
 
-    async fn create_shielded_transfer(
+    async fn create_transfer(
         &self,
         dest: ShieldedAddress,
-        value_sats: u64,
-        fee_sats: u64,
+        value_grains: u64,
+        fee_grains: u64,
+        memo: Option<String>,
     ) -> RpcResult<Txid> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let tx = tokio::task::block_in_place(|| {
-            self.app.wallet.create_shielded_transaction(
-                rand::rng(),
-                &accumulator,
-                dest,
-                Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-                [0u8; 512],
-            )
+        let payment = Payment {
+            address: dest,
+            value: Amount::from_grains(value_grains),
+            memo: encode_memo(memo.as_deref().unwrap_or_default())
+                .map_err(custom_err)?,
+        };
+        self.blocking(move |app| {
+            app.send(Some(payment), None, Amount::from_grains(fee_grains))
         })
-        .map_err(custom_err)?;
-        let txid = tx.txid();
-        let tx = self.app.authorize_orchard_bundle(tx).map_err(custom_err)?;
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn create_transparent_transfer(
-        &self,
-        dest: TransparentAddress,
-        value_sats: u64,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let tx = self
-            .app
-            .wallet
-            .create_transparent_transaction(
-                &accumulator,
-                CoinSelectionHeights {
-                    main_height,
-                    spend_height,
-                },
-                dest,
-                Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn create_transparent_transfer_many(
-        &self,
-        dests: TransparentTransferDests,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let dests = dests
-            .0
-            .into_iter()
-            .map(|(address, value_sats)| {
-                (address, Amount::from_sat(value_sats))
-            })
-            .collect();
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let tx = self
-            .app
-            .wallet
-            .create_transparent_transaction_many(
-                CoinSelectionHeights {
-                    main_height,
-                    spend_height,
-                },
-                &accumulator,
-                &dests,
-                Amount::from_sat(fee_sats),
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn create_unshield(
-        &self,
-        value_sats: u64,
-        fee_sats: u64,
-    ) -> RpcResult<Txid> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let tx = tokio::task::block_in_place(|| {
-            self.app.wallet.create_unshield_transaction(
-                rand::rng(),
-                &accumulator,
-                Amount::from_sat(value_sats),
-                Amount::from_sat(fee_sats),
-            )
-        })
-        .map_err(custom_err)?;
-        let txid = tx.txid();
-        let tx = self.app.authorize_orchard_bundle(tx).map_err(custom_err)?;
-        self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
+        .await
     }
 
     async fn create_withdrawal(
         &self,
-        mainchain_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
-        amount_sats: u64,
-        fee_sats: u64,
-        mainchain_fee_sats: u64,
+        scruple_address: ScrupleAddress,
+        amount_grains: u64,
+        fee_grains: u64,
     ) -> RpcResult<Txid> {
-        let accumulator =
-            self.app.node.get_tip_accumulator().map_err(custom_err)?;
-        let main_height = self
-            .app
-            .node
-            .try_get_mainchain_tip_height()
-            .map_err(custom_err)?
-            .unwrap_or(0);
-        let spend_height = self
-            .app
-            .node
-            .try_get_height()
-            .map_err(custom_err)?
-            .map_or(0, |height| height + 1);
-        let tx = self
-            .app
-            .wallet
-            .create_withdrawal(
-                &accumulator,
-                CoinSelectionHeights {
-                    main_height,
-                    spend_height,
-                },
-                mainchain_address,
-                Amount::from_sat(amount_sats),
-                Amount::from_sat(mainchain_fee_sats),
-                Amount::from_sat(fee_sats),
-            )
-            .map_err(custom_err)?;
-        let txid = tx.txid();
-        let () = self.app.sign_and_send(tx).map_err(custom_err)?;
-        Ok(txid)
-    }
-
-    async fn format_deposit_address(
-        &self,
-        address: TransparentAddress,
-    ) -> RpcResult<String> {
-        let deposit_address = address.format_for_deposit();
-        Ok(deposit_address)
+        let withdrawal = Withdrawal {
+            receiver: scruple_address,
+            payout: Amount::from_grains(amount_grains),
+        };
+        self.blocking(move |app| {
+            app.send(None, Some(withdrawal), Amount::from_grains(fee_grains))
+        })
+        .await
     }
 
     async fn generate_mnemonic(&self) -> RpcResult<String> {
@@ -631,253 +442,73 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         Ok(mnemonic.to_string())
     }
 
-    async fn get_block_template(
-        &self,
-    ) -> RpcResult<rpc_api::wallet::GetBlockTemplateResponse> {
-        let template = self
-            .app
-            .local_pool
-            .spawn_pinned({
-                let app = self.app.clone();
-                move || async move {
-                    app.get_block_template().await.map_err(custom_err)
-                }
-            })
-            .await
-            .unwrap()?;
-        Ok(rpc_api::wallet::GetBlockTemplateResponse {
-            critical_hash: template.header.hash(),
-            block: Block {
-                header: template.header,
-                body: template.body,
-            },
-            fees_sats: template.fees.to_sat(),
-        })
+    async fn get_deposit_addresses(&self) -> RpcResult<Vec<DepositAddress>> {
+        self.app.wallet.get_deposit_addresses().map_err(custom_err)
     }
 
-    async fn get_new_shielded_address(&self) -> RpcResult<ShieldedAddress> {
-        (|| {
-            let mut rwtxn = self.app.wallet.env().write_txn()?;
-            let res = self.app.wallet.get_new_orchard_address(&mut rwtxn)?;
-            rwtxn.commit()?;
-            Ok::<_, thunder_orchard::wallet::Error>(res)
-        })()
-        .map_err(custom_err)
+    async fn get_new_address(&self) -> RpcResult<ShieldedAddress> {
+        self.app.wallet.get_new_address().map_err(custom_err)
     }
 
-    async fn get_new_transparent_address(
-        &self,
-    ) -> RpcResult<TransparentAddress> {
-        (|| {
-            let mut rwtxn = self.app.wallet.env().write_txn()?;
-            let res =
-                self.app.wallet.get_new_transparent_address(&mut rwtxn)?;
-            rwtxn.commit()?;
-            Ok::<_, thunder_orchard::wallet::Error>(res)
-        })()
-        .map_err(custom_err)
-    }
-
-    async fn get_shielded_wallet_addresses(
-        &self,
-    ) -> RpcResult<Vec<ShieldedAddress>> {
-        let addrs = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_shielded_addresses(&rotxn)
-                .map_err(custom_err)?
-        };
-        let mut res: Vec<_> = addrs.into_iter().collect();
-        res.sort_by_key(|addr| addr.bech32m_encode());
-        Ok(res)
-    }
-
-    async fn get_transparent_wallet_addresses(
-        &self,
-    ) -> RpcResult<Vec<TransparentAddress>> {
-        let addrs = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_transparent_addresses(&rotxn)
-                .map_err(custom_err)?
-        };
-        let mut res: Vec<_> = addrs.into_iter().collect();
-        res.sort_by_key(|addr| addr.as_base58());
-        Ok(res)
-    }
-
-    async fn get_wallet_stxos(
-        &self,
-    ) -> RpcResult<Vec<SpentOutput<PointedOutput>>> {
-        let stxos = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app.wallet.get_stxos(&rotxn).map_err(custom_err)?
-        };
-        let stxos = stxos
-            .into_iter()
-            .map(|(outpoint, spent_output)| SpentOutput {
-                output: PointedOutput {
-                    outpoint,
-                    output: spent_output.output,
-                },
-                inpoint: spent_output.inpoint,
-            })
-            .collect();
-        Ok(stxos)
-    }
-
-    async fn get_wallet_stxos_unconfirmed(
-        &self,
-    ) -> RpcResult<Vec<SpentOutput<PointedOutput>>> {
-        let stxos = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_stxos_unconfirmed(&rotxn)
-                .map_err(custom_err)?
-        };
-        let stxos = stxos
-            .into_iter()
-            .map(|(outpoint, spent_output)| SpentOutput {
-                output: PointedOutput {
-                    outpoint,
-                    output: spent_output.output,
-                },
-                inpoint: spent_output.inpoint,
-            })
-            .collect();
-        Ok(stxos)
-    }
-
-    async fn get_wallet_orchard_notes(
-        &self,
-    ) -> RpcResult<Vec<rpc_api::wallet::OrchardNote>> {
-        let notes = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_orchard_notes(&rotxn)
-                .map_err(custom_err)?
-        };
-        let res = notes
-            .into_iter()
-            .map(|(nullifier, note)| rpc_api::wallet::OrchardNote {
-                nullifier,
-                recipient: note.recipient(),
-                value_sats: note.value().to_sat(),
-            })
-            .collect();
-        Ok(res)
-    }
-
-    async fn get_wallet_orchard_notes_unconfirmed(
-        &self,
-    ) -> RpcResult<Vec<rpc_api::wallet::OrchardNote>> {
-        let notes = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_orchard_notes_unconfirmed(&rotxn)
-                .map_err(custom_err)?
-        };
-        let res = notes
-            .into_iter()
-            .map(|(nullifier, note)| rpc_api::wallet::OrchardNote {
-                nullifier,
-                recipient: note.recipient(),
-                value_sats: note.value().to_sat(),
-            })
-            .collect();
-        Ok(res)
-    }
-
-    async fn get_wallet_utxos(&self) -> RpcResult<Vec<PointedOutput>> {
-        let utxos = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app.wallet.get_utxos(&rotxn).map_err(custom_err)?
-        };
-        let utxos = utxos
-            .into_iter()
-            .map(|(outpoint, output)| PointedOutput { outpoint, output })
-            .collect();
-        Ok(utxos)
-    }
-
-    async fn get_wallet_utxos_unconfirmed(
-        &self,
-    ) -> RpcResult<Vec<PointedOutput>> {
-        let utxos = {
-            let rotxn = self.app.wallet.env().read_txn().map_err(|err| {
-                custom_err(thunder_orchard::wallet::Error::from(err))
-            })?;
-            self.app
-                .wallet
-                .get_utxos_unconfirmed(&rotxn)
-                .map_err(custom_err)?
-        };
-        let utxos = utxos
-            .into_iter()
-            .map(|(outpoint, output)| PointedOutput { outpoint, output })
-            .collect();
-        Ok(utxos)
-    }
-
-    async fn mine(&self, fee: Option<u64>) -> RpcResult<()> {
-        let fee = fee.map(bitcoin::Amount::from_sat);
+    async fn get_new_deposit_address(&self) -> RpcResult<DepositAddress> {
         self.app
-            .local_pool
-            .spawn_pinned({
-                let app = self.app.clone();
-                move || async move { app.mine(fee).await.map_err(custom_err) }
+            .wallet
+            .get_new_deposit_address()
+            .map_err(custom_err)
+    }
+
+    async fn get_wallet_addresses(&self) -> RpcResult<Vec<ShieldedAddress>> {
+        self.app.wallet.get_addresses().map_err(custom_err)
+    }
+
+    async fn get_wallet_notes(
+        &self,
+    ) -> RpcResult<Vec<rpc_api::wallet::WalletNote>> {
+        let notes = self.app.wallet.get_notes().map_err(custom_err)?;
+        Ok(notes
+            .into_iter()
+            .map(|note| {
+                wallet_note(
+                    note.note.recipient(),
+                    note.note.value(),
+                    &note.memo,
+                    Some(note.height),
+                    note.origin,
+                )
             })
-            .await
-            .unwrap()
+            .collect())
+    }
+
+    async fn get_wallet_notes_unconfirmed(
+        &self,
+    ) -> RpcResult<Vec<rpc_api::wallet::WalletNote>> {
+        let notes = self
+            .app
+            .wallet
+            .get_unconfirmed_notes()
+            .map_err(custom_err)?;
+        Ok(notes
+            .into_iter()
+            .map(|note| {
+                wallet_note(
+                    note.note.recipient(),
+                    note.note.value(),
+                    &note.memo,
+                    None,
+                    wallet::NoteOrigin::Transaction(note.txid),
+                )
+            })
+            .collect())
+    }
+
+    async fn set_mining(&self, enabled: bool) -> RpcResult<()> {
+        self.app.set_mining(enabled);
+        Ok(())
     }
 
     async fn set_seed_from_mnemonic(&self, mnemonic: String) -> RpcResult<()> {
-        let mnemonic =
-            bip39::Mnemonic::from_phrase(&mnemonic, bip39::Language::English)
-                .map_err(custom_err)?;
-        let seed = bip39::Seed::new(&mnemonic, "");
-        let seed_bytes: [u8; 64] = seed.as_bytes().try_into().map_err(
-            |err: <[u8; 64] as TryFrom<&[u8]>>::Error| custom_err(err),
-        )?;
-        self.app.wallet.set_seed(&seed_bytes).map_err(custom_err)
-    }
-
-    async fn sign_transaction(
-        &self,
-        transaction: thunder_orchard::types::Transaction,
-        broadcast: Option<bool>,
-    ) -> RpcResult<thunder_orchard::types::AuthorizedTransaction> {
-        let mut authorized = self
-            .app
-            .wallet
-            .authorize(rand::rng(), transaction)
-            .map_err(custom_err)?;
-        if let Some(true) = broadcast {
-            let () = self
-                .app
-                .submit_transaction(&mut authorized)
-                .map_err(custom_err)?;
-        }
-        Ok(authorized)
+        self.blocking(move |app| app.set_seed_from_mnemonic(&mnemonic))
+            .await
     }
 }
 

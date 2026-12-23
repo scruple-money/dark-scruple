@@ -8,7 +8,6 @@ use sneed::{db::error as db, env::error as env, rwtxn::error as rwtxn};
 use thiserror::Error;
 use transitive::Transitive;
 
-pub(crate) use crate::net::peer::error as peer;
 use crate::{net::PeerConnectionError, types::Version};
 
 #[derive(Debug, Error)]

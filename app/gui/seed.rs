@@ -1,18 +1,11 @@
-use crate::app::App;
 use eframe::egui;
 
+use crate::{app::App, gui::util::Task};
+
+#[derive(Default)]
 pub struct SetSeed {
     seed: String,
-    passphrase: String,
-}
-
-impl Default for SetSeed {
-    fn default() -> Self {
-        Self {
-            seed: "".into(),
-            passphrase: "".into(),
-        }
-    }
+    task: Task<()>,
 }
 
 impl SetSeed {
@@ -30,20 +23,20 @@ impl SetSeed {
                 self.seed = mnemonic.phrase().into();
             }
         });
-        let passphrase_edit = egui::TextEdit::singleline(&mut self.passphrase)
-            .hint_text("passphrase")
-            .password(true)
-            .clip_text(false);
-        ui.add(passphrase_edit);
         let mnemonic =
             bip39::Mnemonic::from_phrase(&self.seed, bip39::Language::English);
         if ui
-            .add_enabled(mnemonic.is_ok(), egui::Button::new("set"))
+            .add_enabled(
+                mnemonic.is_ok() && !self.task.is_running(),
+                egui::Button::new("set"),
+            )
             .clicked()
         {
-            app.wallet
-                .set_seed_from_mnemonic(self.seed.as_str())
-                .expect("failed to set HD wallet seed");
+            // Finding the notes of the wallet may take a while
+            let seed = self.seed.clone();
+            self.task
+                .start(app, move |app| Ok(app.set_seed_from_mnemonic(&seed)?));
         }
+        let _: Option<&()> = self.task.show(ui);
     }
 }

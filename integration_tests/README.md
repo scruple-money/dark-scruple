@@ -1,25 +1,13 @@
-# Integration tests
+# Integration test
 
-## Setup
-
-The tests drive a real enforcer, bitcoind and electrs. The quickest way to get
-those in place is
-
-```sh
-./scripts/setup_integration_tests.sh
-```
-
-which fetches or builds the binaries and writes their paths to
-`integrationtests.env` in the repo root. 
+`devnet.py` runs a real scruple devnet node and several thunder-orchard nodes.
+It needs Python 3 and a [scruple](https://github.com/scruple-money/scruple)
+binary, and takes a minute or two.
 
 ```sh
-cargo run --example integration_tests
+cargo build --release
+SCRUPLE=../scruple/target/release/scruple integration_tests/devnet.py
 ```
 
-passing a test name after `--` to run a single test.
-
-An env file is only a convenience: setting the variables in the environment
-works just as well, and variables that are already set take precedence over
-`integrationtests.env`. To load a different env file, point
-`THUNDER_ORCHARD_INTEGRATION_TEST_ENV` at it. An example is provided
-[here](/integration_tests/example.env).
+Set `KEEP_DIR` to a directory in order to keep the data and logs. They are
+always kept if the test fails.

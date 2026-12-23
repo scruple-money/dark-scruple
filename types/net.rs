@@ -1,6 +1,4 @@
-use crate::THIS_SIDECHAIN;
-
-pub const DEFAULT_PORT: u16 = 4000 + THIS_SIDECHAIN as u16;
+pub const DEFAULT_PORT: u16 = 4098;
 
 pub mod peer {
     use std::{

@@ -22,19 +22,13 @@ pub mod open_api {
 }
 
 pub mod node {
-    use std::collections::HashSet;
-
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
     use thunder_orchard_types::{
-        Authorization, Block, BlockHash, Body, CoinbaseTxid, Header, InPoint,
-        M6id, MerkleRoot, OutPoint, Output, OutputContent, PointedOutput,
-        SpentOutput, Transaction, TransparentAddress, Txid, WithdrawalBundle,
-        WithdrawalBundleStatus,
+        BlockHash, MainBlockHash, PendingWithdrawal, Transaction, Txid,
+        Withdrawal,
         net::{Peer, PeerAddress, PeerConnectionStatus},
-        state::WithdrawalBundleInfo,
-        transaction,
     };
     use typewit::const_marker::Bool;
     use utoipa::ToSchema;
@@ -81,7 +75,7 @@ pub mod node {
     pub mod get_block {
         use jsonrpsee::{core::RpcResult, proc_macros::rpc};
         use serde::{Deserialize, Serialize, de::DeserializeOwned};
-        use thunder_orchard_types::{Authorization, Coinbase, Header};
+        use thunder_orchard_types::{AuxProof, Coinbase, Header};
         use utoipa::ToSchema;
 
         use crate::node::TransactionVerbose;
@@ -90,12 +84,12 @@ pub mod node {
         pub struct BodyVerbose {
             pub coinbase: Coinbase,
             pub transactions: Vec<TransactionVerbose>,
-            pub authorizations: Vec<Authorization>,
         }
 
         #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
         pub struct BlockVerbose {
             pub header: Header,
+            pub aux_proof: AuxProof,
             pub body: BodyVerbose,
         }
 
@@ -157,21 +151,15 @@ pub mod node {
             use l2l_openapi::open_api;
             use serde::Serialize;
             use thunder_orchard_types::{
-                Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid,
-                Header, M6id, MerkleRoot, Output, OutputContent, Transaction,
-                TransparentAddress, Txid, transaction::Outputs,
+                AuxProof, Block, BlockHash, Body, Coinbase, Header,
+                MainBlockHash, MainRef, MerkleRoot, Transaction, Withdrawal,
             };
             use typewit::const_marker::Bool;
             use utoipa::ToSchema;
 
-            use crate::{
-                node::{
-                    TransactionVerbose,
-                    get_block::{
-                        BlockVerbose, BodyVerbose, RpcServer as GetBlock,
-                    },
-                },
-                schema,
+            use crate::node::{
+                TransactionVerbose,
+                get_block::{BlockVerbose, BodyVerbose, RpcServer as GetBlock},
             };
 
             mod private {
@@ -193,13 +181,9 @@ pub mod node {
             /// This trait exists only as a bound, and should not be implemented
             /// manually
             #[open_api(ref_schemas[
-                Authorization, Block, BlockHash, BlockVerbose, Body,
-                BodyVerbose, Coinbase, CoinbaseTxid, Header, M6id, MerkleRoot,
-                Output, OutputContent, Outputs, Transaction,
-                TransactionVerbose, TransparentAddress, Txid,
-                schema::BitcoinAddr, schema::BitcoinBlockHash,
-                schema::BitcoinOutPoint, schema::UtreexoNodeHash,
-                schema::UtreexoProof,
+                AuxProof, Block, BlockHash, BlockVerbose, Body, BodyVerbose,
+                Coinbase, Header, MainBlockHash, MainRef, MerkleRoot,
+                Transaction, TransactionVerbose, Withdrawal,
             ])]
             #[rpc(server, server_bounds(Self: private::Sealed))]
             pub trait Rpc {
@@ -255,24 +239,20 @@ pub mod node {
         pub block_hash: Option<BlockHash>,
     }
 
+    /// Withdrawals that scruple can pay together
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-    pub struct GetWithdrawalBundleResponse {
-        pub info: WithdrawalBundleInfo,
-        pub status: WithdrawalBundleStatus,
+    pub struct WithdrawalBundle {
+        /// Identifies the bundle in scruple's votes
+        pub id: String,
+        pub total_grains: u64,
+        pub withdrawals: Vec<Withdrawal>,
     }
 
     #[open_api(
         merge_apis[get_block::RpcDoc],
         ref_schemas[
-            Authorization, BlockHash, Body, CoinbaseTxid, Header, InPoint,
-            M6id, MerkleRoot, OutPoint, Output, OutputContent,
-            PeerConnectionStatus, SpentOutput, Transaction, TransparentAddress,
-            Txid, WithdrawalBundle, WithdrawalBundleInfo,
-            WithdrawalBundleStatus, schema::BitcoinAddr,
-            schema::BitcoinBlockHash, schema::BitcoinOutPoint,
-            schema::BitcoinTransaction, schema::BitcoinOutPoint,
-            schema::BitcoinTransaction, schema::SocketAddr,
-            schema::UtreexoNodeHash, schema::UtreexoProof,
+            BlockHash, MainBlockHash, PeerConnectionStatus,
+            Transaction, Txid, Withdrawal, schema::SocketAddr,
         ],
     )]
     #[rpc(
@@ -288,28 +268,11 @@ pub mod node {
         ),
     )]
     pub trait Rpc {
-        /// Connect a block template for which a BMM request was included in the
-        /// specified mainchain block. Returns `true` if it was accepted as the new
-        /// tip.
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "connect_block")]
-        async fn connect_block(
-            &self,
-            block: Block,
-            #[open_api_method_arg(schema(
-                PartialSchema = "schema::BitcoinBlockHash"
-            ))]
-            main_block_hash: bitcoin::BlockHash,
-        ) -> RpcResult<bool>;
-
-        /// Get the best mainchain block hash known by Thunder-Orchard
-        #[open_api_method(output_schema(
-            PartialSchema = "schema::Optional<schema::BitcoinBlockHash>"
-        ))]
+        /// Get the hash of scruple's best block
         #[method(name = "get_best_mainchain_block_hash")]
         async fn get_best_mainchain_block_hash(
             &self,
-        ) -> RpcResult<Option<bitcoin::BlockHash>>;
+        ) -> RpcResult<MainBlockHash>;
 
         /// Get the best sidechain block hash known by Thunder-Orchard
         #[open_api_method(output_schema(
@@ -331,23 +294,6 @@ pub mod node {
             height: u32,
         ) -> RpcResult<Option<thunder_orchard_types::BlockHash>>;
 
-        /// Get mainchain blocks that commit to a specified block hash
-        #[open_api_method(output_schema(
-            PartialSchema = "schema::BitcoinBlockHash"
-        ))]
-        #[method(name = "get_bmm_inclusions")]
-        async fn get_bmm_inclusions(
-            &self,
-            block_hash: thunder_orchard_types::BlockHash,
-        ) -> RpcResult<Vec<bitcoin::BlockHash>>;
-
-        /// Get stxos for addresses
-        #[method(name = "get_stxos")]
-        async fn get_stxos(
-            &self,
-            addresses: HashSet<TransparentAddress>,
-        ) -> RpcResult<Vec<PointedOutput<SpentOutput>>>;
-
         /// Get transaction by txid
         #[method(name = "get_transaction")]
         async fn get_transaction(
@@ -355,54 +301,37 @@ pub mod node {
             txid: Txid,
         ) -> RpcResult<Option<GetTransactionResponse>>;
 
-        /// Get utxos for addresses
-        #[method(name = "get_utxos")]
-        async fn get_utxos(
-            &self,
-            addresses: HashSet<TransparentAddress>,
-        ) -> RpcResult<Vec<PointedOutput>>;
-
-        /// Get withdrawal bundle by M6id
-        #[method(name = "get_withdrawal_bundle")]
-        async fn get_withdrawal_bundle(
-            &self,
-            m6id: M6id,
-        ) -> RpcResult<Option<GetWithdrawalBundleResponse>>;
-
         /// Get the current block count
         #[method(name = "getblockcount")]
         async fn getblockcount(&self) -> RpcResult<u32>;
-
-        /// Get the height of the latest failed withdrawal bundle
-        #[method(name = "latest_failed_withdrawal_bundle_height")]
-        async fn latest_failed_withdrawal_bundle_height(
-            &self,
-        ) -> RpcResult<Option<u32>>;
 
         /// List peers
         #[method(name = "list_peers")]
         async fn list_peers(&self) -> RpcResult<Vec<Peer>>;
 
-        /// List all UTXOs
-        #[method(name = "list_utxos")]
-        async fn list_utxos(&self) -> RpcResult<Vec<PointedOutput>>;
-
-        /// Get pending withdrawal bundle
+        /// Get the bundle of withdrawals that should be proposed to scruple
+        /// next, if there is anything to withdraw
         #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "pending_withdrawal_bundle")]
-        async fn pending_withdrawal_bundle(
+        #[method(name = "next_withdrawal_bundle")]
+        async fn next_withdrawal_bundle(
             &self,
         ) -> RpcResult<Option<WithdrawalBundle>>;
 
-        /// Get total sidechain wealth
+        /// List withdrawals that scruple did not pay yet, oldest first
+        #[method(name = "pending_withdrawals")]
+        async fn pending_withdrawals(
+            &self,
+        ) -> RpcResult<Vec<PendingWithdrawal>>;
+
+        /// Get total value of the unspent notes, in grains
         #[method(name = "sidechain_wealth")]
-        async fn sidechain_wealth_sats(&self) -> RpcResult<u64>;
+        async fn sidechain_wealth(&self) -> RpcResult<u64>;
 
         /// Verify and broadcast a transaction
         #[method(name = "submit_transaction")]
         async fn submit_transaction(
             &self,
-            transaction: transaction::Authorized<Transaction>,
+            transaction: Transaction,
         ) -> RpcResult<Txid>;
     }
 }
@@ -412,220 +341,141 @@ pub mod wallet {
     use l2l_openapi::open_api;
     use serde::{Deserialize, Serialize};
     use thunder_orchard_types::{
-        Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid, Header,
-        InPoint, M6id, MerkleRoot, OutPoint, Output, OutputContent,
-        PointedOutput, ShieldedAddress, SpentOutput, Transaction,
-        TransparentAddress, Txid,
-        orchard::Nullifier,
-        transaction::{self, Outputs},
-        wallet::{Balance, TransparentTransferDests},
+        DepositAddress, ScrupleAddress, ShieldedAddress, Txid,
+        wallet::{Balance, ScrupleOutput},
     };
     use utoipa::ToSchema;
 
-    use crate::{open_api, schema};
+    use crate::open_api;
 
-    #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-    pub struct GetBlockTemplateResponse {
-        /// Block hash to commit to in a BMM request
-        pub critical_hash: BlockHash,
-        /// Block to pass to `connect_block` once its BMM request is included in a
-        /// mainchain block
-        pub block: Block,
-        /// Fees collected by the transactions in the block, in sats
-        pub fees_sats: u64,
+    /// Where a note comes from
+    #[derive(Clone, Copy, Debug, Deserialize, Serialize, ToSchema)]
+    #[serde(rename_all = "snake_case")]
+    pub enum NoteOrigin {
+        Coinbase,
+        Deposit,
+        Transaction,
     }
 
-    /// Orchard note that the wallet holds
+    /// Shielded note that belongs to the wallet
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-    pub struct OrchardNote {
-        pub nullifier: Nullifier,
-        pub recipient: ShieldedAddress,
-        pub value_sats: u64,
+    pub struct WalletNote {
+        /// `None` if the note was not paid to an address, but deposited
+        pub address: Option<ShieldedAddress>,
+        /// `None` if unconfirmed
+        pub height: Option<u32>,
+        /// UTF-8 memo, if there is one
+        pub memo: Option<String>,
+        pub origin: NoteOrigin,
+        pub txid: Option<Txid>,
+        pub value_grains: u64,
     }
 
     #[open_api(ref_schemas[
-        Authorization, Block, BlockHash, Body, Coinbase, CoinbaseTxid, Header,
-        InPoint, M6id, MerkleRoot, Nullifier, OutPoint, Output, OutputContent,
-        Outputs, PointedOutput, ShieldedAddress, Transaction,
-        TransparentAddress, Txid, schema::BitcoinAddr,
-        schema::BitcoinBlockHash, schema::BitcoinOutPoint,
-        schema::UtreexoNodeHash, schema::UtreexoProof,
+        NoteOrigin, ShieldedAddress, Txid,
     ])]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
     pub trait Rpc {
-        /// Get balance in sats
+        /// Tell scruple miners about a confirmed deposit or proposal output,
+        /// so that they sweep it. Returns the scruple txid of the
+        /// announcement.
+        #[method(name = "announce_scruple_output")]
+        async fn announce_scruple_output(
+            &self,
+            fake_keys: Vec<String>,
+            refund_key: Option<String>,
+        ) -> RpcResult<String>;
+
+        /// Get balance in grains
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "balance")]
         async fn balance(&self) -> RpcResult<Balance>;
 
-        /// Deposit to address
-        #[open_api_method(output_schema(
-            PartialSchema = "schema::BitcoinTxid"
-        ))]
-        #[method(name = "create_deposit")]
-        async fn create_deposit(
+        /// Get the scruple address to pay in order to deposit to a deposit
+        /// address of this chain. The refund key is a scruple public key that
+        /// can take back a deposit that miners do not sweep.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "create_deposit_output")]
+        async fn create_deposit_output(
             &self,
-            address: TransparentAddress,
-            value_sats: u64,
-            fee_sats: u64,
-        ) -> RpcResult<bitcoin::Txid>;
+            address: DepositAddress,
+            refund_key: Option<String>,
+        ) -> RpcResult<ScrupleOutput>;
 
-        /// Create a tx that shields transparent funds
-        #[method(name = "create_shield")]
-        async fn create_shield(
+        /// Get the scruple address to pay in order to propose the next bundle
+        /// of withdrawals. Scruple returns the proposal bond when it pays the
+        /// bundle, if a refund key is specified.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "create_proposal_output")]
+        async fn create_proposal_output(
             &self,
-            value_sats: u64,
-            fee_sats: u64,
-        ) -> RpcResult<Txid>;
+            refund_key: Option<String>,
+        ) -> RpcResult<Option<ScrupleOutput>>;
 
-        /// Create a tx that transfers shielded funds to the specified address
-        #[method(name = "create_shielded_transfer")]
-        async fn create_shielded_transfer(
+        /// Transfer funds to the specified address
+        #[method(name = "create_transfer")]
+        async fn create_transfer(
             &self,
             dest: ShieldedAddress,
-            value_sats: u64,
-            fee_sats: u64,
+            value_grains: u64,
+            fee_grains: u64,
+            memo: Option<String>,
         ) -> RpcResult<Txid>;
 
-        /// Create a tx that transfers funds to the specified address
-        /// transparently
-        #[method(name = "create_transparent_transfer")]
-        async fn create_transparent_transfer(
-            &self,
-            dest: TransparentAddress,
-            value_sats: u64,
-            fee_sats: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Create a tx that transfers funds to each transparent address in
-        /// `dests`, which maps a transparent address to a value in sats.
-        #[method(name = "create_transparent_transfer_many")]
-        async fn create_transparent_transfer_many(
-            &self,
-            dests: TransparentTransferDests,
-            fee_sats: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Create a tx that unshields shielded funds
-        #[method(name = "create_unshield")]
-        async fn create_unshield(
-            &self,
-            value_sats: u64,
-            fee_sats: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Creates a tx that initiates a withdrawal to the specified mainchain
-        /// address
+        /// Burn funds in order to withdraw them to a scruple address.
+        /// The address and the amount are public.
         #[method(name = "create_withdrawal")]
         async fn create_withdrawal(
             &self,
-            #[open_api_method_arg(schema(
-                PartialSchema = "schema::BitcoinAddr"
-            ))]
-            mainchain_address: bitcoin::Address<
-                bitcoin::address::NetworkUnchecked,
-            >,
-            amount_sats: u64,
-            fee_sats: u64,
-            mainchain_fee_sats: u64,
+            scruple_address: ScrupleAddress,
+            amount_grains: u64,
+            fee_grains: u64,
         ) -> RpcResult<Txid>;
-
-        /// Format a deposit address
-        #[method(name = "format_deposit_address")]
-        async fn format_deposit_address(
-            &self,
-            address: TransparentAddress,
-        ) -> RpcResult<String>;
 
         /// Generate a mnemonic seed phrase
         #[method(name = "generate_mnemonic")]
         async fn generate_mnemonic(&self) -> RpcResult<String>;
 
-        /// Assemble a block to blind merge mine, without requesting BMM for it.
-        /// The caller requests BMM for `critical_hash` itself, then passes the
-        /// block back to `connect_block`.
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "get_block_template")]
-        async fn get_block_template(
+        /// Get the deposit addresses that were given out, oldest first
+        #[method(name = "get_deposit_addresses")]
+        async fn get_deposit_addresses(&self)
+        -> RpcResult<Vec<DepositAddress>>;
+
+        /// Get a new address
+        #[method(name = "get_new_address")]
+        async fn get_new_address(&self) -> RpcResult<ShieldedAddress>;
+
+        /// Get a new address for a deposit from scruple. The address and the
+        /// amount of a deposit are public, so each address should be used only
+        /// once.
+        #[method(name = "get_new_deposit_address")]
+        async fn get_new_deposit_address(&self) -> RpcResult<DepositAddress>;
+
+        /// Get wallet addresses, oldest first
+        #[method(name = "get_wallet_addresses")]
+        async fn get_wallet_addresses(&self)
+        -> RpcResult<Vec<ShieldedAddress>>;
+
+        /// Get the confirmed unspent notes of the wallet
+        #[method(name = "get_wallet_notes")]
+        async fn get_wallet_notes(&self) -> RpcResult<Vec<WalletNote>>;
+
+        /// Get the notes that unconfirmed transactions pay to the wallet
+        #[method(name = "get_wallet_notes_unconfirmed")]
+        async fn get_wallet_notes_unconfirmed(
             &self,
-        ) -> RpcResult<GetBlockTemplateResponse>;
+        ) -> RpcResult<Vec<WalletNote>>;
 
-        /// Get a new shielded address
-        #[method(name = "get_new_shielded_address")]
-        async fn get_new_shielded_address(&self) -> RpcResult<ShieldedAddress>;
-
-        /// Get a new transparent address
-        #[method(name = "get_new_transparent_address")]
-        async fn get_new_transparent_address(
-            &self,
-        ) -> RpcResult<TransparentAddress>;
-
-        /// Get shielded wallet addresses, sorted by bech32m encoding
-        #[method(name = "get_shielded_wallet_addresses")]
-        async fn get_shielded_wallet_addresses(
-            &self,
-        ) -> RpcResult<Vec<thunder_orchard_types::orchard::Address>>;
-
-        /// Get transparent wallet addresses, sorted by base58 encoding
-        #[method(name = "get_transparent_wallet_addresses")]
-        async fn get_transparent_wallet_addresses(
-            &self,
-        ) -> RpcResult<Vec<TransparentAddress>>;
-
-        /// Get confirmed wallet Orchard notes, sorted by nullifier.
-        #[method(name = "get_wallet_orchard_notes")]
-        async fn get_wallet_orchard_notes(&self)
-        -> RpcResult<Vec<OrchardNote>>;
-
-        /// Get wallet Orchard notes from unconfirmed transactions, sorted by
-        /// nullifier.
-        #[method(name = "get_wallet_orchard_notes_unconfirmed")]
-        async fn get_wallet_orchard_notes_unconfirmed(
-            &self,
-        ) -> RpcResult<Vec<OrchardNote>>;
-
-        /// Get wallet UTXOs
-        #[method(name = "get_wallet_utxos")]
-        async fn get_wallet_utxos(&self) -> RpcResult<Vec<PointedOutput>>;
-
-        /// Get wallet STXOs
-        #[method(name = "get_wallet_stxos")]
-        async fn get_wallet_stxos(
-            &self,
-        ) -> RpcResult<Vec<SpentOutput<PointedOutput>>>;
-
-        /// Get unconfirmed wallet STXOs
-        #[method(name = "get_wallet_stxos_unconfirmed")]
-        async fn get_wallet_stxos_unconfirmed(
-            &self,
-        ) -> RpcResult<Vec<SpentOutput<PointedOutput>>>;
-
-        /// Get unconfirmed wallet UTXOs
-        #[method(name = "get_wallet_utxos_unconfirmed")]
-        async fn get_wallet_utxos_unconfirmed(
-            &self,
-        ) -> RpcResult<Vec<PointedOutput>>;
-
-        /// Attempt to mine a sidechain block
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "mine")]
-        async fn mine(&self, fee: Option<u64>) -> RpcResult<()>;
+        /// Start or stop merge-mining
+        #[method(name = "set_mining")]
+        async fn set_mining(&self, enabled: bool) -> RpcResult<()>;
 
         /// Set the wallet seed from a mnemonic seed phrase
-        #[open_api_method(output_schema(ToSchema))]
         #[method(name = "set_seed_from_mnemonic")]
         async fn set_seed_from_mnemonic(
             &self,
             mnemonic: String,
         ) -> RpcResult<()>;
-
-        /// Sign a transaction, and optionally broadcast it.
-        #[method(name = "sign_transaction")]
-        async fn sign_transaction(
-            &self,
-            transaction: Transaction,
-            broadcast: Option<bool>,
-        ) -> RpcResult<transaction::Authorized<Transaction>>;
     }
 }
 

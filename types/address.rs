@@ -1,105 +1,10 @@
 use std::str::FromStr;
 
-use bitcoin::{
-    bech32,
-    hashes::{Hash as _, sha256},
-};
-use borsh::{BorshDeserialize, BorshSerialize};
 use bytemuck::TransparentWrapper;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use serde_with::{DeserializeAs, DisplayFromStr, SerializeAs};
+use serde_with::{DeserializeAs, SerializeAs};
 use thiserror::Error;
 use utoipa::ToSchema;
-
-use crate::{
-    THIS_SIDECHAIN,
-    error::ParseTransparentAddress as ParseTransparentAddressError,
-};
-
-#[derive(
-    BorshDeserialize,
-    BorshSerialize,
-    Clone,
-    Copy,
-    Eq,
-    Hash,
-    Ord,
-    PartialEq,
-    PartialOrd,
-    ToSchema,
-)]
-#[schema(value_type = String)]
-pub struct TransparentAddress(pub [u8; 20]);
-
-impl TransparentAddress {
-    pub const ALL_ZEROS: Self = Self([0; 20]);
-
-    pub fn as_base58(&self) -> String {
-        bitcoin::base58::encode(&self.0)
-    }
-
-    /// Format with `s{sidechain_number}_` prefix and a checksum postfix
-    pub fn format_for_deposit(&self) -> String {
-        let prefix = format!("s{}_{}_", THIS_SIDECHAIN, self.as_base58());
-        let prefix_digest =
-            sha256::Hash::hash(prefix.as_bytes()).to_byte_array();
-        format!("{prefix}{}", const_hex::encode(&prefix_digest[..3]))
-    }
-}
-
-impl std::fmt::Display for TransparentAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_base58())
-    }
-}
-
-impl std::fmt::Debug for TransparentAddress {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.as_base58())
-    }
-}
-
-impl From<[u8; 20]> for TransparentAddress {
-    fn from(other: [u8; 20]) -> Self {
-        Self(other)
-    }
-}
-
-impl FromStr for TransparentAddress {
-    type Err = ParseTransparentAddressError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        let address = bitcoin::base58::decode(s)?;
-        Ok(TransparentAddress(address.try_into().map_err(
-            |address: Vec<u8>| Self::Err::WrongLength(address.len()),
-        )?))
-    }
-}
-
-impl<'de> Deserialize<'de> for TransparentAddress {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        if deserializer.is_human_readable() {
-            DisplayFromStr::deserialize_as(deserializer)
-        } else {
-            <[u8; 20] as Deserialize>::deserialize(deserializer).map(Self)
-        }
-    }
-}
-
-impl Serialize for TransparentAddress {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        if serializer.is_human_readable() {
-            Serialize::serialize(&self.as_base58(), serializer)
-        } else {
-            Serialize::serialize(&self.0, serializer)
-        }
-    }
-}
 
 #[derive(Debug, Error)]
 #[error("Wrong Bech32 HRP. Expected {expected} but decoded {decoded}")]
@@ -116,7 +21,7 @@ pub enum Bech32mDecodeError {
     InvalidBytes { bytes: [u8; 43] },
     #[error(transparent)]
     WrongHrp(#[from] Box<WrongHrpError>),
-    #[error("Wrong decoded byte length. Must decode to 32 bytes of data.")]
+    #[error("Wrong decoded byte length. Must decode to 43 bytes of data.")]
     WrongSize,
     #[error("Wrong Bech32 variant. Only Bech32m is accepted.")]
     WrongVariant,
@@ -191,8 +96,8 @@ impl<'de> Deserialize<'de> for ShieldedAddress {
         struct InvalidAddress([u8; 43]);
 
         if deserializer.is_human_readable() {
-            let s = <&'de str>::deserialize(deserializer)?;
-            Self::bech32m_decode(s).map_err(|err| {
+            let s = String::deserialize(deserializer)?;
+            Self::bech32m_decode(&s).map_err(|err| {
                 let err_msg = format!("{:+}", errors::fmt(&err));
                 <D::Error as serde::de::Error>::custom(err_msg)
             })
@@ -229,50 +134,6 @@ impl Serialize for ShieldedAddress {
         } else {
             let bytes: [u8; 43] = self.0.to_raw_address_bytes();
             serde_with::Bytes::serialize_as(&bytes, serializer)
-        }
-    }
-}
-
-#[derive(Debug, Error)]
-#[error(
-    "Failed to parse address: ({:+}), ({:+})",
-    errors::fmt(.shielded),
-    errors::fmt(.transparent),
-)]
-pub struct AddressParseError {
-    shielded: <ShieldedAddress as FromStr>::Err,
-    transparent: <TransparentAddress as FromStr>::Err,
-}
-
-/// Transparent or shielded address
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-#[serde(untagged)]
-pub enum Address {
-    Shielded(ShieldedAddress),
-    Transparent(TransparentAddress),
-}
-
-impl std::fmt::Display for Address {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Shielded(addr) => addr.fmt(f),
-            Self::Transparent(addr) => addr.fmt(f),
-        }
-    }
-}
-
-impl FromStr for Address {
-    type Err = AddressParseError;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match ShieldedAddress::from_str(s) {
-            Ok(addr) => Ok(Self::Shielded(addr)),
-            Err(shielded) => match TransparentAddress::from_str(s) {
-                Ok(addr) => Ok(Self::Transparent(addr)),
-                Err(transparent) => Err(Self::Err {
-                    shielded,
-                    transparent,
-                }),
-            },
         }
     }
 }

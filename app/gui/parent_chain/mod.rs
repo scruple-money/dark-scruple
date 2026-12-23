@@ -1,39 +1,38 @@
+//! Deposits from scruple, and withdrawals to scruple
+
 use eframe::egui;
 use strum::{EnumIter, IntoEnumIterator};
 
 use crate::app::App;
 
+mod deposit;
 mod info;
-mod transfer;
+mod withdraw;
 
+use deposit::Deposit;
 use info::Info;
-use transfer::Transfer;
+use withdraw::Withdraw;
 
 #[derive(Default, EnumIter, Eq, PartialEq, strum::Display)]
 enum Tab {
     #[default]
-    #[strum(to_string = "Transfer")]
-    Transfer,
+    #[strum(to_string = "Deposit")]
+    Deposit,
+    #[strum(to_string = "Withdraw")]
+    Withdraw,
     #[strum(to_string = "Info")]
     Info,
 }
 
+#[derive(Default)]
 pub struct ParentChain {
+    deposit: Deposit,
     info: Info,
     tab: Tab,
-    transfer: Transfer,
+    withdraw: Withdraw,
 }
 
 impl ParentChain {
-    pub fn new(app: Option<&App>) -> Self {
-        let info = Info::new(app);
-        Self {
-            info,
-            tab: Tab::default(),
-            transfer: Transfer::default(),
-        }
-    }
-
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
         egui::Panel::top("parent_chain_tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -44,12 +43,9 @@ impl ParentChain {
             });
         });
         egui::CentralPanel::default().show(ui, |ui| match self.tab {
-            Tab::Transfer => {
-                self.transfer.show(app, ui);
-            }
-            Tab::Info => {
-                self.info.show(app, ui);
-            }
+            Tab::Deposit => self.deposit.show(app, ui),
+            Tab::Withdraw => self.withdraw.show(app, ui),
+            Tab::Info => self.info.show(app, ui),
         });
     }
 }

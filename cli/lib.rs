@@ -1,4 +1,4 @@
-use std::{marker::PhantomData, time::Duration};
+use std::time::Duration;
 
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
@@ -10,111 +10,82 @@ use thunder_orchard_app_rpc_api::{
     wallet::RpcClient as _,
 };
 use thunder_orchard_types::{
-    M6id, ShieldedAddress, TransparentAddress, Txid, net::PeerAddress,
-    wallet::TransparentTransferDests,
+    BlockHash, DepositAddress, ScrupleAddress, ShieldedAddress, Transaction,
+    Txid, net::PeerAddress,
 };
 use tracing_subscriber::layer::SubscriberExt as _;
 
-struct JsonParser<T>(PhantomData<T>);
-
-impl<T> JsonParser<T> {
-    fn parse(
-        s: &str,
-    ) -> Result<T, serde_path_to_error::Error<serde_json::Error>>
-    where
-        T: serde::de::DeserializeOwned,
-    {
-        let mut deserializer = serde_json::Deserializer::from_str(s);
-        serde_path_to_error::deserialize(&mut deserializer)
-    }
+/// Parse the JSON representation of a transaction
+fn parse_transaction(
+    s: &str,
+) -> Result<Box<Transaction>, serde_path_to_error::Error<serde_json::Error>> {
+    let mut deserializer = serde_json::Deserializer::from_str(s);
+    serde_path_to_error::deserialize(&mut deserializer)
 }
 
 #[derive(Clone, Debug, Subcommand)]
 #[command(arg_required_else_help(true))]
 pub enum Command {
-    /// Get balance in sats
-    Balance,
-    /// Connect a block for which a BMM request was included in the specified
-    /// mainchain block. The block is the JSON returned by `get-block-template`.
-    ConnectBlock {
-        block: String,
-        main_block_hash: bitcoin::BlockHash,
+    /// Tell scruple miners about a confirmed deposit or proposal output, so
+    /// that they sweep it
+    AnnounceScrupleOutput {
+        /// Tagged keys, as returned when creating the output
+        #[arg(required = true)]
+        fake_keys: Vec<String>,
+        /// The refund key that was used to create the output, if any
+        #[arg(long)]
+        refund_key: Option<String>,
     },
+    /// Get balance in grains
+    Balance,
     /// Connect to a peer
     ConnectPeer { addr: PeerAddress },
-    /// Deposit to address
-    CreateDeposit {
-        address: TransparentAddress,
+    /// Get the scruple address to pay in order to deposit to a deposit address
+    CreateDepositOutput {
+        address: DepositAddress,
+        /// Scruple public key that can take back a deposit that is not swept
         #[arg(long)]
-        value_sats: u64,
-        #[arg(long)]
-        fee_sats: u64,
+        refund_key: Option<String>,
     },
-    /// Create a tx that shields transparent funds
-    CreateShield {
+    /// Get the scruple address to pay in order to propose the next bundle of
+    /// withdrawals
+    CreateProposalOutput {
+        /// Scruple public key that gets the proposal bond back
         #[arg(long)]
-        value_sats: u64,
-        #[arg(long)]
-        fee_sats: u64,
+        refund_key: Option<String>,
     },
-    /// Create a tx that transfers shielded funds to the specified address
-    CreateShieldedTransfer {
+    /// Transfer funds to the specified address
+    CreateTransfer {
         dest: ShieldedAddress,
         #[arg(long)]
-        value_sats: u64,
+        value_grains: u64,
         #[arg(long)]
-        fee_sats: u64,
+        fee_grains: u64,
+        /// Message that only the recipient can read
+        #[arg(long)]
+        memo: Option<String>,
     },
-    /// Create a tx that transfers funds to the specified address
-    /// transparently
-    CreateTransparentTransfer {
-        dest: TransparentAddress,
-        #[arg(long)]
-        value_sats: u64,
-        #[arg(long)]
-        fee_sats: u64,
-    },
-    /// Create a tx that transfers funds to each transparent address in a
-    /// JSON map of transparent address to value in sats, such as
-    /// `{"<address>": 1000}`
-    CreateTransparentTransferMany {
-        #[arg(value_parser = JsonParser::<TransparentTransferDests>::parse)]
-        dests: TransparentTransferDests,
-        #[arg(long)]
-        fee_sats: u64,
-    },
-    /// Create a tx that unshields shielded funds
-    CreateUnshield {
-        #[arg(long)]
-        value_sats: u64,
-        #[arg(long)]
-        fee_sats: u64,
-    },
-    /// Creates a tx that initiates a withdrawal to the specified mainchain
-    /// address
+    /// Burn funds in order to withdraw them to a scruple address. The address
+    /// and the amount are public.
     CreateWithdrawal {
-        mainchain_address: bitcoin::Address<bitcoin::address::NetworkUnchecked>,
+        scruple_address: ScrupleAddress,
         #[arg(long)]
-        amount_sats: u64,
+        amount_grains: u64,
         #[arg(long)]
-        fee_sats: u64,
-        #[arg(long)]
-        mainchain_fee_sats: u64,
+        fee_grains: u64,
     },
     /// Delete peer from known_peers DB.
     /// Connections to the peer are not terminated.
     ForgetPeer { addr: PeerAddress },
-    /// Format a deposit address
-    FormatDepositAddress { address: TransparentAddress },
     /// Generate a mnemonic seed phrase
     GenerateMnemonic,
-    /// Get the best mainchain block hash
+    /// Get the hash of scruple's best block
     GetBestMainchainBlockHash,
     /// Get the best sidechain block hash
     GetBestSidechainBlockHash,
     /// Get the block with specified block hash, if it exists
     GetBlock {
-        block_hash: thunder_orchard_types::BlockHash,
+        block_hash: BlockHash,
         verbose: Option<bool>,
     },
     /// Get the current block count
@@ -122,99 +93,54 @@ pub enum Command {
     /// Get the block hash at the specified height in the active chain, if it
     /// exists
     GetBlockHash { height: u32 },
-    /// Assemble a block to blind merge mine, without requesting BMM for it
-    GetBlockTemplate,
-    /// Get mainchain blocks that commit to a specified block hash
-    GetBmmInclusions {
-        block_hash: thunder_orchard_types::BlockHash,
-    },
-    /// Get a new shielded address
-    GetNewShieldedAddress,
-    /// Get a new transparent address
-    GetNewTransparentAddress,
-    /// Get shielded wallet addresses, sorted by bech32m encoding
-    GetShieldedWalletAddresses,
-    /// Get stxos for addresses
-    GetStxos {
-        #[arg(required = true)]
-        addresses: Vec<TransparentAddress>,
-    },
+    /// Get the deposit addresses that were given out, oldest first
+    GetDepositAddresses,
+    /// Get a new address
+    GetNewAddress,
+    /// Get a new address for a single deposit from scruple
+    GetNewDepositAddress,
     /// Get transaction by txid
     GetTransaction { txid: Txid },
-    /// Get transparent wallet addresses, sorted by base58 encoding
-    GetTransparentWalletAddresses,
-    /// Get utxos for addresses
-    GetUtxos {
-        #[arg(required = true)]
-        addresses: Vec<TransparentAddress>,
-    },
-    /// Get confirmed wallet Orchard notes, sorted by nullifier
-    GetWalletOrchardNotes,
-    /// Get wallet Orchard notes from unconfirmed transactions, sorted by
-    /// nullifier
-    GetWalletOrchardNotesUnconfirmed,
-    /// Get wallet STXOs
-    GetWalletStxos,
-    /// Get unconfirmed wallet STXOs
-    GetWalletStxosUnconfirmed,
-    /// Get wallet UTXOs
-    GetWalletUtxos,
-    /// Get unconfirmed wallet UTXOs
-    GetWalletUtxosUnconfirmed,
-    /// Get withdrawal bundle by M6id
-    GetWithdrawalBundle { m6id: M6id },
+    /// Get wallet addresses, oldest first
+    GetWalletAddresses,
+    /// Get the confirmed unspent notes of the wallet
+    GetWalletNotes,
+    /// Get the notes that unconfirmed transactions pay to the wallet
+    GetWalletNotesUnconfirmed,
     /// Invalidate a block, potentially re-orging to a valid ancestor of the
     /// current tip.
-    InvalidateBlock {
-        block_hash: thunder_orchard_types::BlockHash,
-    },
-    /// Get the height of the latest failed withdrawal bundle
-    LatestFailedWithdrawalBundleHeight,
+    InvalidateBlock { block_hash: BlockHash },
     /// List peers
     ListPeers,
-    /// List all UTXOs
-    ListUtxos,
-    /// Attempt to mine a sidechain block
-    Mine {
-        #[arg(long)]
-        fee_sats: Option<u64>,
-    },
-    /// Get pending withdrawal bundle
-    PendingWithdrawalBundle,
+    /// Get the bundle of withdrawals that should be proposed to scruple next
+    NextWithdrawalBundle,
     /// Show OpenAPI schema
     #[command(name = "openapi-schema")]
     OpenApiSchema,
+    /// List withdrawals that scruple did not pay yet, oldest first
+    PendingWithdrawals,
     /// Remove a tx from the mempool
     RemoveFromMempool { txid: Txid },
+    /// Start or stop merge-mining
+    SetMining {
+        #[arg(action = clap::ArgAction::Set)]
+        enabled: bool,
+    },
     /// Set the wallet seed from a mnemonic seed phrase
     SetSeedFromMnemonic { mnemonic: String },
-    /// Get total sidechain wealth
+    /// Get total value of the unspent notes, in grains
     SidechainWealth,
-    /// Sign a transaction, and optionally broadcast it.
-    SignTransaction {
-        #[arg(value_parser = JsonParser::<thunder_orchard_types::Transaction>::parse)]
-        transaction: thunder_orchard_types::Transaction,
-        #[arg(default_value_t = false)]
-        broadcast: bool,
-    },
     /// Verify and broadcast a transaction
     SubmitTransaction {
-        #[arg(
-            value_parser =
-                JsonParser::<thunder_orchard_types::AuthorizedTransaction>::parse
-        )]
-        transaction: thunder_orchard_types::AuthorizedTransaction,
+        #[arg(value_parser = parse_transaction)]
+        transaction: Box<Transaction>,
     },
     /// Stop the node
     Stop,
 }
 
 fn default_rpc_url() -> url::Url {
-    url::Url::parse(&format!(
-        "http://localhost:60{}",
-        thunder_orchard_types::THIS_SIDECHAIN
-    ))
-    .unwrap()
+    url::Url::parse("http://localhost:6098").unwrap()
 }
 
 #[derive(Clone, Debug, Parser)]
@@ -242,108 +168,69 @@ where
     RpcClient: ClientT + Sync,
 {
     Ok(match command {
-        Command::Balance => {
-            let balance = rpc_client.balance().await?;
-            serde_json::to_string_pretty(&balance)?
-        }
-        Command::ConnectBlock {
-            block,
-            main_block_hash,
+        Command::AnnounceScrupleOutput {
+            fake_keys,
+            refund_key,
         } => {
-            let block = serde_json::from_str(&block)?;
-            let accepted =
-                rpc_client.connect_block(block, main_block_hash).await?;
-            format!("{accepted}")
+            let res = rpc_client
+                .announce_scruple_output(fake_keys, refund_key)
+                .await?;
+            res.to_string()
         }
-        Command::GetBlockHash { height } => {
-            let block_hash = rpc_client.get_block_hash(height).await?;
-            serde_json::to_string_pretty(&block_hash)?
+        Command::Balance => {
+            let res = rpc_client.balance().await?;
+            serde_json::to_string_pretty(&res)?
         }
         Command::ConnectPeer { addr } => {
             let () = rpc_client.connect_peer(addr).await?;
             String::default()
         }
-        Command::CreateDeposit {
+        Command::CreateDepositOutput {
             address,
-            value_sats,
-            fee_sats,
+            refund_key,
         } => {
-            let txid = rpc_client
-                .create_deposit(address, value_sats, fee_sats)
+            let res = rpc_client
+                .create_deposit_output(address, refund_key)
                 .await?;
-            format!("{txid}")
+            serde_json::to_string_pretty(&res)?
         }
-        Command::CreateShield {
-            value_sats,
-            fee_sats,
-        } => {
-            let txid = rpc_client.create_shield(value_sats, fee_sats).await?;
-            format!("{txid}")
+        Command::CreateProposalOutput { refund_key } => {
+            let res = rpc_client.create_proposal_output(refund_key).await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::CreateShieldedTransfer {
+        Command::CreateTransfer {
             dest,
-            value_sats,
-            fee_sats,
+            value_grains,
+            fee_grains,
+            memo,
         } => {
-            let txid = rpc_client
-                .create_shielded_transfer(dest, value_sats, fee_sats)
+            let res = rpc_client
+                .create_transfer(dest, value_grains, fee_grains, memo)
                 .await?;
-            format!("{txid}")
-        }
-        Command::CreateTransparentTransfer {
-            dest,
-            value_sats,
-            fee_sats,
-        } => {
-            let txid = rpc_client
-                .create_transparent_transfer(dest, value_sats, fee_sats)
-                .await?;
-            format!("{txid}")
-        }
-        Command::CreateTransparentTransferMany { dests, fee_sats } => {
-            let txid = rpc_client
-                .create_transparent_transfer_many(dests, fee_sats)
-                .await?;
-            format!("{txid}")
-        }
-        Command::CreateUnshield {
-            value_sats,
-            fee_sats,
-        } => {
-            let txid = rpc_client.create_unshield(value_sats, fee_sats).await?;
-            format!("{txid}")
+            res.to_string()
         }
         Command::CreateWithdrawal {
-            mainchain_address,
-            amount_sats,
-            fee_sats,
-            mainchain_fee_sats,
+            scruple_address,
+            amount_grains,
+            fee_grains,
         } => {
-            let txid = rpc_client
-                .create_withdrawal(
-                    mainchain_address,
-                    amount_sats,
-                    fee_sats,
-                    mainchain_fee_sats,
-                )
+            let res = rpc_client
+                .create_withdrawal(scruple_address, amount_grains, fee_grains)
                 .await?;
-            format!("{txid}")
+            res.to_string()
         }
         Command::ForgetPeer { addr } => {
-            rpc_client.forget_peer(addr).await?;
+            let () = rpc_client.forget_peer(addr).await?;
             String::default()
-        }
-        Command::FormatDepositAddress { address } => {
-            rpc_client.format_deposit_address(address).await?
         }
         Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
         Command::GetBestMainchainBlockHash => {
-            let block_hash = rpc_client.get_best_mainchain_block_hash().await?;
-            serde_json::to_string_pretty(&block_hash)?
+            let res = rpc_client.get_best_mainchain_block_hash().await?;
+            serde_json::to_string_pretty(&res)?
         }
         Command::GetBestSidechainBlockHash => {
-            let block_hash = rpc_client.get_best_sidechain_block_hash().await?;
-            serde_json::to_string_pretty(&block_hash)?
+            let res = rpc_client.get_best_sidechain_block_hash().await?;
+            serde_json::to_string_pretty(&res)?
         }
         Command::GetBlock {
             block_hash,
@@ -361,104 +248,52 @@ where
             }
         },
         Command::GetBlockcount => {
-            let blockcount = rpc_client.getblockcount().await?;
-            format!("{blockcount}")
+            let res = rpc_client.getblockcount().await?;
+            res.to_string()
         }
-        Command::GetBlockTemplate => {
-            let template = rpc_client.get_block_template().await?;
-            serde_json::to_string_pretty(&template)?
+        Command::GetBlockHash { height } => {
+            let res = rpc_client.get_block_hash(height).await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::GetBmmInclusions { block_hash } => {
-            let bmm_inclusions =
-                rpc_client.get_bmm_inclusions(block_hash).await?;
-            serde_json::to_string_pretty(&bmm_inclusions)?
+        Command::GetDepositAddresses => {
+            let res = rpc_client.get_deposit_addresses().await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::GetNewShieldedAddress => {
-            let address = rpc_client.get_new_shielded_address().await?;
-            format!("{address}")
+        Command::GetNewAddress => {
+            let res = rpc_client.get_new_address().await?;
+            res.to_string()
         }
-        Command::GetNewTransparentAddress => {
-            let address = rpc_client.get_new_transparent_address().await?;
-            format!("{address}")
-        }
-        Command::GetShieldedWalletAddresses => {
-            let addresses = rpc_client.get_shielded_wallet_addresses().await?;
-            serde_json::to_string_pretty(&addresses)?
-        }
-        Command::GetStxos { addresses } => {
-            let addresses = addresses.into_iter().collect();
-            let stxos = rpc_client.get_stxos(addresses).await?;
-            serde_json::to_string_pretty(&stxos)?
+        Command::GetNewDepositAddress => {
+            let res = rpc_client.get_new_deposit_address().await?;
+            res.to_string()
         }
         Command::GetTransaction { txid } => {
-            let tx_info = rpc_client.get_transaction(txid).await?;
-            serde_json::to_string_pretty(&tx_info)?
+            let res = rpc_client.get_transaction(txid).await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::GetTransparentWalletAddresses => {
-            let addresses =
-                rpc_client.get_transparent_wallet_addresses().await?;
-            serde_json::to_string_pretty(&addresses)?
+        Command::GetWalletAddresses => {
+            let res = rpc_client.get_wallet_addresses().await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::GetUtxos { addresses } => {
-            let addresses = addresses.into_iter().collect();
-            let utxos = rpc_client.get_utxos(addresses).await?;
-            serde_json::to_string_pretty(&utxos)?
+        Command::GetWalletNotes => {
+            let res = rpc_client.get_wallet_notes().await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::GetWalletOrchardNotes => {
-            let notes = rpc_client.get_wallet_orchard_notes().await?;
-            serde_json::to_string_pretty(&notes)?
-        }
-        Command::GetWalletOrchardNotesUnconfirmed => {
-            let notes =
-                rpc_client.get_wallet_orchard_notes_unconfirmed().await?;
-            serde_json::to_string_pretty(&notes)?
-        }
-        Command::GetWalletStxos => {
-            let stxos = rpc_client.get_wallet_stxos().await?;
-            serde_json::to_string_pretty(&stxos)?
-        }
-        Command::GetWalletStxosUnconfirmed => {
-            let stxos = rpc_client.get_wallet_stxos_unconfirmed().await?;
-            serde_json::to_string_pretty(&stxos)?
-        }
-        Command::GetWalletUtxos => {
-            let utxos = rpc_client.get_wallet_utxos().await?;
-            serde_json::to_string_pretty(&utxos)?
-        }
-        Command::GetWalletUtxosUnconfirmed => {
-            let utxos = rpc_client.get_wallet_utxos_unconfirmed().await?;
-            serde_json::to_string_pretty(&utxos)?
-        }
-        Command::GetWithdrawalBundle { m6id } => {
-            let withdrawal_bundle =
-                rpc_client.get_withdrawal_bundle(m6id).await?;
-            serde_json::to_string_pretty(&withdrawal_bundle)?
+        Command::GetWalletNotesUnconfirmed => {
+            let res = rpc_client.get_wallet_notes_unconfirmed().await?;
+            serde_json::to_string_pretty(&res)?
         }
         Command::InvalidateBlock { block_hash } => {
             let () = rpc_client.invalidate_block(block_hash).await?;
             String::default()
         }
-        Command::LatestFailedWithdrawalBundleHeight => {
-            let height =
-                rpc_client.latest_failed_withdrawal_bundle_height().await?;
-            serde_json::to_string_pretty(&height)?
-        }
         Command::ListPeers => {
-            let peers = rpc_client.list_peers().await?;
-            serde_json::to_string_pretty(&peers)?
+            let res = rpc_client.list_peers().await?;
+            serde_json::to_string_pretty(&res)?
         }
-        Command::ListUtxos => {
-            let utxos = rpc_client.list_utxos().await?;
-            serde_json::to_string_pretty(&utxos)?
-        }
-        Command::Mine { fee_sats } => {
-            let () = rpc_client.mine(fee_sats).await?;
-            String::default()
-        }
-        Command::PendingWithdrawalBundle => {
-            let withdrawal_bundle =
-                rpc_client.pending_withdrawal_bundle().await?;
-            serde_json::to_string_pretty(&withdrawal_bundle)?
+        Command::NextWithdrawalBundle => {
+            let res = rpc_client.next_withdrawal_bundle().await?;
+            serde_json::to_string_pretty(&res)?
         }
         Command::OpenApiSchema => {
             use utoipa::OpenApi as _;
@@ -472,8 +307,16 @@ where
                 .merge(thunder_orchard_app_rpc_api::wallet::RpcDoc::openapi());
             schema.to_pretty_json()?
         }
+        Command::PendingWithdrawals => {
+            let res = rpc_client.pending_withdrawals().await?;
+            serde_json::to_string_pretty(&res)?
+        }
         Command::RemoveFromMempool { txid } => {
             let () = rpc_client.remove_from_mempool(txid).await?;
+            String::default()
+        }
+        Command::SetMining { enabled } => {
+            let () = rpc_client.set_mining(enabled).await?;
             String::default()
         }
         Command::SetSeedFromMnemonic { mnemonic } => {
@@ -481,21 +324,12 @@ where
             String::default()
         }
         Command::SidechainWealth => {
-            let sidechain_wealth = rpc_client.sidechain_wealth_sats().await?;
-            format!("{sidechain_wealth}")
-        }
-        Command::SignTransaction {
-            transaction,
-            broadcast,
-        } => {
-            let authorized = rpc_client
-                .sign_transaction(transaction, Some(broadcast))
-                .await?;
-            serde_json::to_string_pretty(&authorized)?
+            let res = rpc_client.sidechain_wealth().await?;
+            res.to_string()
         }
         Command::SubmitTransaction { transaction } => {
-            let txid = rpc_client.submit_transaction(transaction).await?;
-            format!("{txid}")
+            let res = rpc_client.submit_transaction(*transaction).await?;
+            res.to_string()
         }
         Command::Stop => {
             let () = rpc_client.stop().await?;

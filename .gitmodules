@@ -1,6 +1,0 @@
-[submodule "mainchain"]
-	path = mainchain
-	url = https://github.com/LayerTwo-Labs/mainchain.git
-[submodule "bip300301_enforcer"]
-	path = bip300301_enforcer
-	url = https://github.com/LayerTwo-Labs/bip300301_enforcer.git

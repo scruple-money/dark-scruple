@@ -1,239 +1,93 @@
 use eframe::egui;
-use human_size::{Byte, Kibibyte, Mebibyte, SpecificSize};
-use thunder_orchard::types::{GetValue, OutPoint};
+use thunder_orchard::types::{Amount, Transaction, Txid};
 
 use crate::app::App;
 
+use super::util::{UiExt as _, show_amount, show_size};
+
 #[derive(Default)]
 pub struct MemPoolExplorer {
-    current: usize,
+    current: Option<Txid>,
+}
+
+fn get_transactions(app: &App) -> Option<Vec<Transaction>> {
+    let chain = app.node.chain();
+    let rotxn = chain.env().read_txn().ok()?;
+    chain.mempool().take_all(&rotxn).ok()
+}
+
+/// Shows all there is to know about a transaction, which is not much
+fn show_transaction(app: &App, transaction: &Transaction, ui: &mut egui::Ui) {
+    let fee = transaction.get_fee().unwrap_or(Amount::ZERO);
+    let mut rows = vec![
+        ("Txid", transaction.txid().to_string()),
+        ("Fee", show_amount(fee)),
+        (
+            "Shielded actions",
+            transaction.orchard_bundle.actions().len().to_string(),
+        ),
+        ("Size", show_size(transaction.canonical_size().unwrap_or(0))),
+    ];
+    if let Some(withdrawal) = &transaction.withdrawal {
+        let main_chain = app.node.chain().main_chain();
+        rows.extend([
+            ("Withdraws", show_amount(withdrawal.payout)),
+            (
+                "To scruple address",
+                main_chain.format_address(&withdrawal.receiver),
+            ),
+        ]);
+    }
+    for (title, value) in rows {
+        ui.horizontal(|ui| {
+            ui.monospace(format!("{title}: "));
+            ui.monospace_selectable_singleline(false, value);
+        });
+    }
 }
 
 impl MemPoolExplorer {
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        let transactions = app
-            .and_then(|app| app.node.get_all_transactions().ok())
-            .unwrap_or_default();
-        let utxos = app
-            .and_then(|app| {
-                let rotxn = app.wallet.env().read_txn().ok()?;
-                app.wallet.get_utxos(&rotxn).ok()
-            })
-            .unwrap_or_default();
-        egui::ScrollArea::horizontal().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.vertical(|ui| {
-                    ui.set_width(250.0);
-                    ui.heading("Transactions");
-                    ui.separator();
-                    egui::Grid::new("transactions").striped(true).show(
-                        ui,
-                        |ui| {
-                            ui.monospace("txid");
-                            ui.monospace("value out");
-                            ui.monospace("fee");
-                            ui.end_row();
-                            for (index, transaction) in
-                                transactions.iter().enumerate()
-                            {
-                                let mut value_out: bitcoin::Amount =
-                                    transaction
-                                        .transaction
-                                        .outputs
-                                        .iter()
-                                        .map(GetValue::get_value)
-                                        .sum();
-                                let mut value_in: bitcoin::Amount = transaction
-                                    .transaction
-                                    .inputs
-                                    .iter()
-                                    .map(|(outpoint, _)| {
-                                        utxos
-                                            .get(outpoint)
-                                            .map(GetValue::get_value)
-                                    })
-                                    .sum::<Option<bitcoin::Amount>>()
-                                    .unwrap_or(bitcoin::Amount::ZERO);
-                                if let Some(orchard_bundle) = transaction
-                                    .transaction
-                                    .orchard_bundle
-                                    .as_ref()
-                                {
-                                    let value_balance =
-                                        orchard_bundle.value_balance();
-                                    if value_balance.is_positive() {
-                                        value_in +=
-                                            value_balance.unsigned_abs();
-                                    } else {
-                                        value_out +=
-                                            value_balance.unsigned_abs();
-                                    }
-                                };
-                                let txid = &format!(
-                                    "{}",
-                                    transaction.transaction.txid()
-                                )[0..8];
-                                if value_in >= value_out {
-                                    let fee = value_in - value_out;
-                                    ui.selectable_value(
-                                        &mut self.current,
-                                        index,
-                                        txid.to_string(),
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(
-                                            egui::Align::Max,
-                                        ),
-                                        |ui| {
-                                            ui.monospace(format!(
-                                                "{value_out}"
-                                            ));
-                                        },
-                                    );
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(
-                                            egui::Align::Max,
-                                        ),
-                                        |ui| {
-                                            ui.monospace(format!("{fee}"));
-                                        },
-                                    );
-                                    ui.end_row();
-                                } else {
-                                    ui.selectable_value(
-                                        &mut self.current,
-                                        index,
-                                        txid.to_string(),
-                                    );
-                                    ui.monospace("invalid");
-                                    ui.end_row();
-                                }
-                            }
-                        },
-                    );
+        let Some(app) = app else {
+            return;
+        };
+        let transactions = get_transactions(app).unwrap_or_default();
+        if transactions.is_empty() {
+            ui.heading("No transactions in mempool");
+            return;
+        }
+        egui::ScrollArea::both().show(ui, |ui| {
+            ui.heading("Transactions");
+            egui::Grid::new("transactions")
+                .striped(true)
+                .show(ui, |ui| {
+                    for title in ["txid", "kind", "fee"] {
+                        ui.monospace(title);
+                    }
+                    ui.end_row();
+                    for transaction in &transactions {
+                        let txid = transaction.txid();
+                        ui.selectable_value(
+                            &mut self.current,
+                            Some(txid),
+                            &txid.to_string()[0..8],
+                        );
+                        ui.monospace(match transaction.withdrawal {
+                            Some(_) => "withdrawal",
+                            None => "transfer",
+                        });
+                        let fee = transaction.get_fee().unwrap_or(Amount::ZERO);
+                        ui.monospace(show_amount(fee));
+                        ui.end_row();
+                    }
                 });
-                if let Some(transaction) = transactions.get(self.current) {
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(250.0);
-                        ui.heading("Inputs");
-                        ui.separator();
-                        egui::Grid::new("inputs").striped(true).show(
-                            ui,
-                            |ui| {
-                                ui.monospace("kind");
-                                ui.monospace("outpoint");
-                                ui.monospace("value");
-                                ui.end_row();
-                                for (outpoint, _) in
-                                    &transaction.transaction.inputs
-                                {
-                                    let (kind, hash, vout) = match outpoint {
-                                        OutPoint::Regular { txid, vout } => (
-                                            "regular",
-                                            format!("{txid}"),
-                                            *vout,
-                                        ),
-                                        OutPoint::Deposit(outpoint) => (
-                                            "deposit",
-                                            format!("{}", outpoint.txid),
-                                            outpoint.vout,
-                                        ),
-                                        OutPoint::Coinbase { txid, vout } => (
-                                            "coinbase",
-                                            format!("{txid}"),
-                                            *vout,
-                                        ),
-                                        OutPoint::UnsuccessfulWithdrawal {
-                                            m6id,
-                                            vout,
-                                            ..
-                                        } => (
-                                            "unsuccessful withdrawal",
-                                            format!("{m6id}"),
-                                            *vout,
-                                        ),
-                                    };
-                                    let output = &utxos[outpoint];
-                                    let hash = &hash[0..8];
-                                    let value = output.get_value();
-                                    ui.monospace(kind.to_string());
-                                    ui.monospace(format!("{hash}:{vout}",));
-                                    ui.monospace(format!("{value}",));
-                                    ui.end_row();
-                                }
-                            },
-                        );
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(250.0);
-                        ui.heading("Outputs");
-                        ui.separator();
-                        egui::Grid::new("outputs").striped(true).show(
-                            ui,
-                            |ui| {
-                                ui.monospace("vout");
-                                ui.monospace("address");
-                                ui.monospace("value");
-                                ui.end_row();
-                                for (vout, output) in transaction
-                                    .transaction
-                                    .outputs
-                                    .iter()
-                                    .enumerate()
-                                {
-                                    let address =
-                                        &format!("{}", output.address)[0..8];
-                                    let value = output.get_value();
-                                    ui.monospace(format!("{vout}"));
-                                    ui.monospace(address.to_string());
-                                    ui.monospace(format!("{value}"));
-                                    ui.end_row();
-                                }
-                            },
-                        );
-                    });
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(400.0);
-                        ui.heading("Viewing");
-                        ui.separator();
-                        let txid = transaction.transaction.txid();
-                        ui.monospace(format!("Txid:             {txid}"));
-                        let transaction_size = bincode::serialize(&transaction)
-                            .unwrap_or(vec![])
-                            .len();
-                        let transaction_size = if let Ok(transaction_size) =
-                            SpecificSize::new(transaction_size as f64, Byte)
-                        {
-                            let bytes = transaction_size.to_bytes();
-                            if bytes < 1024 {
-                                format!("{transaction_size}")
-                            } else if bytes < 1024 * 1024 {
-                                let transaction_size: SpecificSize<Kibibyte> =
-                                    transaction_size.into();
-                                format!("{transaction_size}")
-                            } else {
-                                let transaction_size: SpecificSize<Mebibyte> =
-                                    transaction_size.into();
-                                format!("{transaction_size}")
-                            }
-                        } else {
-                            "".into()
-                        };
-                        ui.monospace(format!(
-                            "Transaction size: {transaction_size}"
-                        ));
-                    });
-                } else {
-                    ui.separator();
-                    ui.vertical(|ui| {
-                        ui.set_width(400.0);
-                        ui.heading("No transactions in mempool");
-                    });
-                }
-            });
+            if let Some(transaction) = transactions
+                .iter()
+                .find(|transaction| Some(transaction.txid()) == self.current)
+            {
+                ui.separator();
+                show_transaction(app, transaction, ui);
+            }
         });
     }
 }

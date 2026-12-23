@@ -4,9 +4,9 @@ use heed::types::{SerdeBincode, Unit};
 use sneed::{DatabaseUnique, RoDatabaseUnique, RwTxn, UnitKey};
 
 use crate::{
-    state::{self, error::Orchard as Error},
+    state::Error,
     types::{
-        BlockHash, VERSION, Version,
+        BlockHash,
         orchard::{Anchor, Frontier, MerkleHashOrchard, Nullifier},
     },
 };
@@ -24,17 +24,15 @@ pub struct Orchard {
     historical_roots:
         DatabaseUnique<SerdeBincode<Anchor>, SerdeBincode<Option<BlockHash>>>,
     nullifiers: DatabaseUnique<SerdeBincode<Nullifier>, Unit>,
-    /// Version number for this DB
-    version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
 impl Orchard {
-    pub const NUM_DBS: u32 = 5;
+    pub const NUM_DBS: u32 = 4;
 
     pub fn new<Tls>(
         env: &sneed::Env<Tls>,
         rwtxn: &mut RwTxn,
-    ) -> Result<Self, state::Error> {
+    ) -> Result<Self, Error> {
         let block_hash_to_root =
             DatabaseUnique::create(env, rwtxn, "orchard_block_hash_to_root")?;
         let frontier = DatabaseUnique::create(env, rwtxn, "orchard_frontier")?;
@@ -42,14 +40,11 @@ impl Orchard {
             DatabaseUnique::create(env, rwtxn, "orchard_historical_roots")?;
         let nullifiers =
             DatabaseUnique::create(env, rwtxn, "orchard_nullifiers")?;
-        let version =
-            DatabaseUnique::create(env, rwtxn, "state_orchard_version")?;
         let res = Self {
             block_hash_to_root,
             frontier,
             historical_roots,
             nullifiers,
-            version,
         };
         if !res.frontier.contains_key(rwtxn, &())? {
             res.frontier.put(rwtxn, &(), &Frontier::empty())?;
@@ -60,9 +55,6 @@ impl Orchard {
             res.historical_roots.put(rwtxn, &empty_root, &None)?;
         }
         assert_ne!(res.block_hash_to_root.len(rwtxn)?, 0);
-        if !res.version.contains_key(rwtxn, &())? {
-            res.version.put(rwtxn, &(), &*VERSION)?;
-        }
         Ok(res)
     }
 

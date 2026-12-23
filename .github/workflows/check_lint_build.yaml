@@ -25,8 +25,7 @@ name: Check, Lint, Build
 
 env:
   CARGO_TERM_COLOR: always
-  ELECTRS_VERSION: v3.2.0
-  BITCOIND_UNPATCHED_VERSION: "30.2"
+  SCRUPLE_REPO: https://github.com/scruple-money/scruple.git
 
 jobs:
   check-lint:
@@ -34,9 +33,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      
+
+      # Cargo.toml refers to `../scruple`
+      - name: Clone scruple
+        run: git clone --depth 1 "$SCRUPLE_REPO" ../scruple
+
       - name: Install pinned Rust toolchain
         # Channel and components come from rust-toolchain.toml, which is the
         # single source of truth for the Rust version.
@@ -75,123 +76,16 @@ jobs:
           (github.event_name == 'workflow_dispatch' && inputs.cargo_deny_check == 'auto' && (steps.changed-files.outputs.cargo_lock == 'true' || steps.changed-files.outputs.deny_toml == 'true'))
         uses: EmbarkStudios/cargo-deny-action@v2
 
-  cache-electrs:
-    name: Build electrs if not cached
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check cache
-        id: check-cache
-        uses: actions/cache/restore@v6
-        with:
-          lookup-only: true
-          path: ${{ runner.temp }}/electrs/target/release/electrs
-          key: electrs-${{ env.ELECTRS_VERSION }}
-
-      - name: Build electrs
-        if: steps.check-cache.outputs.cache-hit != 'true'
-        # The rocksdb source in electrs uses uint64_t without <cstdint>, which
-        # GCC 13 and later reject.
-        env:
-          CXXFLAGS: -include cstdint
-        run: |
-          git clone --branch ${{ env.ELECTRS_VERSION }} --depth 1 https://github.com/mempool/electrs.git ${{ runner.temp }}/electrs
-          pushd ${{ runner.temp }}/electrs
-          cargo build --locked --release
-          popd
-
-      - name: Save cache
-        if: steps.check-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: ${{ runner.temp }}/electrs/target/release/electrs
-          key: electrs-${{ env.ELECTRS_VERSION }}
-
-
   integration-test:
     name: Integration test
     runs-on: ubuntu-latest
-    needs: [cache-electrs, check-lint]
+    needs: [check-lint]
     steps:
       - uses: actions/checkout@v6
-        with:
-          submodules: "recursive"
 
-      # The enforcer scripts hold the eCash channel and its regtest
-      # parameters, so they move with the submodule.
-      - name: Read ecash-com/bitcoin parameters
-        id: ecash
-        run: |
-          setup=bip300301_enforcer/scripts/setup_integration_tests.sh
-          channels="$("$setup" --print-channels)"
-          if [ "$(printf '%s\n' "$channels" | grep -c .)" -ne 1 ]; then
-            echo "::error::expected one ecash channel, got: $channels"
-            exit 1
-          fi
-          {
-            echo "channel=$channels"
-            echo "regtest_magic=$("$setup" --print-regtest-magic "$channels")"
-            echo "op_drivechain=$("$setup" --print-op-drivechain "$channels")"
-            echo "fork=$("$setup" --print-fork "$channels")"
-            echo "replay_protection_lock_time=$("$setup" --print-replay-protection-lock-time "$channels")"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Download ecash-com/bitcoin (${{ steps.ecash.outputs.channel }})
-        run: |
-          bip300301_enforcer/scripts/fetch_ecash_bitcoin.sh \
-            '${{ steps.ecash.outputs.channel }}' \
-            x86_64-unknown-linux-gnu \
-            '${{ runner.temp }}/deps/bitcoin-ecash'
-
-      - name: Cache bitcoin unpatched
-        id: cache-bitcoin-unpatched
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/deps/bitcoin-unpatched
-          key: bitcoin-unpatched-x86_64-linux-${{ env.BITCOIND_UNPATCHED_VERSION }}
-
-      - name: Download bitcoin unpatched
-        if: steps.cache-bitcoin-unpatched.outputs.cache-hit != 'true'
-        run: |
-          cd "${{ runner.temp }}"
-          VERSION='${{ env.BITCOIND_UNPATCHED_VERSION }}'
-          TARBALL="bitcoin-${VERSION}-x86_64-linux-gnu.tar.gz"
-          wget -q "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/${TARBALL}" \
-            "https://bitcoincore.org/bin/bitcoin-core-${VERSION}/SHA256SUMS"
-          sha256sum --ignore-missing --check SHA256SUMS
-          tar -xf "${TARBALL}"
-          rm "${TARBALL}" SHA256SUMS
-          mkdir -p deps
-          rm -rf deps/bitcoin-unpatched
-          mv "bitcoin-${VERSION}/bin" deps/bitcoin-unpatched
-          rm -r "bitcoin-${VERSION}"
-
-      # Use the enforcer build of the commit the submodule pins, not the
-      # moving `latest` build. Any commit on enforcer master has one.
-      - name: Read the enforcer submodule commit
-        id: enforcer
-        run: echo "sha=$(git rev-parse HEAD:bip300301_enforcer)" >> "$GITHUB_OUTPUT"
-
-      - name: Cache bip300301_enforcer
-        id: cache-enforcer
-        uses: actions/cache@v6
-        with:
-          path: ${{ runner.temp }}/deps/bip300301-enforcer
-          key: bip300301-enforcer-x86_64-linux-${{ steps.enforcer.outputs.sha }}
-
-      - name: Download bip300301_enforcer ${{ steps.enforcer.outputs.sha }}
-        if: steps.cache-enforcer.outputs.cache-hit != 'true'
-        run: |
-          scripts/fetch_enforcer.sh \
-            '${{ steps.enforcer.outputs.sha }}' \
-            x86_64-unknown-linux-gnu \
-            '${{ runner.temp }}/deps/bip300301-enforcer'
-
-      - name: Restore electrs from cache
-        uses: actions/cache/restore@v6
-        with:
-          fail-on-cache-miss: true
-          path: ${{ runner.temp }}/electrs/target/release/electrs
-          key: electrs-${{ env.ELECTRS_VERSION }}
+      # Cargo.toml refers to `../scruple`
+      - name: Clone scruple
+        run: git clone --depth 1 "$SCRUPLE_REPO" ../scruple
 
       - name: Install pinned Rust toolchain
         # Channel comes from rust-toolchain.toml.
@@ -203,40 +97,26 @@ jobs:
           cache-all-crates: "true"
           shared-key: release-x86_64-unknown-linux-gnu
 
-      - name: Build (release)
-        run: cargo build --release --bin thunder_orchard_app --example integration_tests
+      - name: Build scruple
+        run: cargo build --locked --release --bin scruple
+        working-directory: ../scruple
 
-      - name: Run integration tests
-        id: runIntegrationTests
-        run: |
-          export BIP300301_ENFORCER='${{ runner.temp }}/deps/bip300301-enforcer'
-          export BITCOIND='${{ runner.temp }}/deps/bitcoin-ecash/bitcoind'
-          export BITCOIND_REGTEST_MAGIC='${{ steps.ecash.outputs.regtest_magic }}'
-          export BITCOIND_OP_DRIVECHAIN='${{ steps.ecash.outputs.op_drivechain }}'
-          export BITCOIND_FORK='${{ steps.ecash.outputs.fork }}'
-          export BITCOIND_REPLAY_PROTECTION_LOCK_TIME='${{ steps.ecash.outputs.replay_protection_lock_time }}'
-          export BITCOIND_UNPATCHED='${{ runner.temp }}/deps/bitcoin-unpatched/bitcoind'
-          export ELECTRS='${{ runner.temp }}/electrs/target/release/electrs'
-          export THUNDER_ORCHARD_APP='target/release/thunder_orchard_app'
-          # Each test leaks a TempDir holding per-component stdout/stderr
-          # (thunder and the enforcer run at trace level). Point TMPDIR at a
-          # known directory so the "Upload integration test logs" step can
-          # collect them as artifacts when a test fails.
-          export TMPDIR="$RUNNER_TEMP/it-logs"
-          mkdir -p "$TMPDIR"
-          target/release/examples/integration_tests
+      - name: Build (release)
+        run: cargo build --release
+
+      - name: Run integration test
+        run: integration_tests/devnet.py
+        env:
+          SCRUPLE: ../scruple/target/release/scruple
+          KEEP_DIR: ${{ runner.temp }}/it-logs
 
       - name: Upload integration test logs
-        # Only on failure: the leaked TempDirs are what we need to diagnose
-        # flakes. Restricted to log files so we don't upload bitcoind
-        # block/chainstate data.
+        # Restricted to log files so we don't upload databases
         if: failure()
         uses: actions/upload-artifact@v7
         with:
           name: integration-test-logs
-          path: |
-            ${{ runner.temp }}/it-logs/**/*.txt
-            ${{ runner.temp }}/it-logs/**/*.log
+          path: ${{ runner.temp }}/it-logs/*.log
           retention-days: 14
           if-no-files-found: warn
 
@@ -276,9 +156,11 @@ jobs:
         if: ${{ matrix.name == 'x86_64-pc-windows-gnu' }}
 
       - uses: actions/checkout@v6
-        with:
-          submodules: recursive
-      
+
+      # Cargo.toml refers to `../scruple`
+      - name: Clone scruple
+        run: git clone --depth 1 "$SCRUPLE_REPO" ../scruple
+
       - name: Install pinned Rust toolchain
         # Channel comes from rust-toolchain.toml; the cross-compilation
         # target comes from the build matrix.

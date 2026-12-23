@@ -1,9 +1,9 @@
 use std::task::Poll;
 
-use eframe::egui::{self, RichText};
+use eframe::egui;
 use strum::{EnumIter, IntoEnumIterator};
-use thunder_orchard::{util::Watchable, wallet::Wallet};
-use util::{BITCOIN_LOGO_FA, BITCOIN_ORANGE, show_btc_amount};
+use thunder_orchard::{types::Amount, util::Watchable, wallet::Wallet};
+use util::show_amount;
 
 use crate::{app::App, line_buffer::LineBuffer, util::PromiseStream};
 
@@ -16,17 +16,14 @@ mod miner;
 mod parent_chain;
 mod seed;
 mod util;
-mod withdrawals;
 
 use block_explorer::BlockExplorer;
 use coins::Coins;
 use console_logs::ConsoleLogs;
 use fonts::FONT_DEFINITIONS;
 use mempool_explorer::MemPoolExplorer;
-use miner::Miner;
 use parent_chain::ParentChain;
 use seed::SetSeed;
-use withdrawals::Withdrawals;
 
 use self::util::UiExt;
 
@@ -37,17 +34,15 @@ pub struct EguiApp {
     coins: Coins,
     console_logs: ConsoleLogs,
     mempool_explorer: MemPoolExplorer,
-    miner: Miner,
     parent_chain: ParentChain,
     set_seed: SetSeed,
     tab: Tab,
-    withdrawals: Withdrawals,
 }
 
 #[derive(Default, EnumIter, Eq, PartialEq, strum::Display)]
 enum Tab {
     #[default]
-    #[strum(to_string = "Parent Chain")]
+    #[strum(to_string = "Scruple")]
     ParentChain,
     #[strum(to_string = "Coins")]
     Coins,
@@ -55,8 +50,6 @@ enum Tab {
     MemPoolExplorer,
     #[strum(to_string = "Block Explorer")]
     BlockExplorer,
-    #[strum(to_string = "Withdrawals")]
-    Withdrawals,
     #[strum(to_string = "Console / Logs")]
     ConsoleLogs,
 }
@@ -86,7 +79,7 @@ struct BottomPanel {
     initialized: Option<BottomPanelInitialized>,
     /// None if uninitialized
     /// Some(None) if failed to initialize
-    balance: Option<Option<bitcoin::Amount>>,
+    balance: Option<Option<Amount>>,
 }
 
 impl BottomPanel {
@@ -108,7 +101,7 @@ impl BottomPanel {
         match initialized.wallet_updated.poll_next() {
             Some(Poll::Ready(())) => {
                 self.balance = match initialized.app.wallet.get_balance() {
-                    Ok(balance) => Some(Some(balance.total())),
+                    Ok(balance) => Some(Some(balance.total)),
                     Err(err) => {
                         let err = anyhow::Error::from(err);
                         tracing::error!("Failed to update balance: {err:#}");
@@ -124,13 +117,9 @@ impl BottomPanel {
     fn show_balance(&self, ui: &mut egui::Ui) {
         match self.balance {
             Some(Some(balance)) => {
-                ui.monospace(
-                    RichText::new(BITCOIN_LOGO_FA.to_string())
-                        .color(BITCOIN_ORANGE),
-                );
                 ui.monospace_selectable_singleline(
                     false,
-                    format!("Balance: {}", show_btc_amount(balance)),
+                    format!("Balance: {}", show_amount(balance)),
                 );
             }
             Some(None) => {
@@ -145,7 +134,7 @@ impl BottomPanel {
         }
     }
 
-    fn show(&mut self, miner: &mut Miner, ui: &mut egui::Ui) {
+    fn show(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             self.update();
             self.show_balance(ui);
@@ -166,7 +155,7 @@ impl BottomPanel {
 
             ui.add_space(this_target_width);
             ui.separator();
-            miner.show(
+            miner::show(
                 self.initialized
                     .as_ref()
                     .map(|initialized| &initialized.app),
@@ -203,7 +192,6 @@ impl EguiApp {
             .as_ref()
             .and_then(|app| app.node.try_get_height().ok().flatten())
             .unwrap_or(0);
-        let parent_chain = ParentChain::new(app.as_ref());
         Self {
             app,
             block_explorer: BlockExplorer::new(height),
@@ -211,11 +199,9 @@ impl EguiApp {
             coins,
             console_logs,
             mempool_explorer: MemPoolExplorer::default(),
-            miner: Miner::default(),
-            parent_chain,
+            parent_chain: ParentChain::default(),
             set_seed: SetSeed::default(),
             tab: Tab::default(),
-            withdrawals: Withdrawals::default(),
         }
     }
 }
@@ -245,7 +231,7 @@ impl eframe::App for EguiApp {
                 });
             });
             egui::Panel::bottom("bottom_panel")
-                .show(ui, |ui| self.bottom_panel.show(&mut self.miner, ui));
+                .show(ui, |ui| self.bottom_panel.show(ui));
             egui::CentralPanel::default().show(ui, |ui| match self.tab {
                 Tab::ParentChain => {
                     self.parent_chain.show(self.app.as_ref(), ui)
@@ -258,9 +244,6 @@ impl eframe::App for EguiApp {
                 }
                 Tab::BlockExplorer => {
                     self.block_explorer.show(self.app.as_ref(), ui);
-                }
-                Tab::Withdrawals => {
-                    self.withdrawals.show(self.app.as_ref(), ui);
                 }
                 Tab::ConsoleLogs => {
                     self.console_logs.show(self.app.as_ref(), ui);

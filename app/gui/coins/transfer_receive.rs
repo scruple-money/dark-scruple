@@ -1,221 +1,109 @@
 use eframe::egui::{self, Button};
-use thunder_orchard::types::{
-    Address, ShieldedAddress, TransparentAddress, wallet::CoinSelectionHeights,
+use thunder_orchard::{
+    types::{Amount, ShieldedAddress},
+    wallet::Payment,
 };
 
-use crate::{app::App, gui::util::UiExt};
+use crate::{
+    app::App,
+    gui::util::{Task, UiExt as _, amount_edit},
+    rpc_server::encode_memo,
+};
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct Transfer {
     dest: String,
     amount: String,
     fee: String,
-}
-
-fn create_transfer(
-    app: &App,
-    dest: Address,
-    amount: bitcoin::Amount,
-    fee: bitcoin::Amount,
-) -> anyhow::Result<()> {
-    let accumulator = app.node.get_tip_accumulator()?;
-    let tx = match dest {
-        Address::Shielded(dest) => {
-            let tx = app.wallet.create_shielded_transaction(
-                rand::rng(),
-                &accumulator,
-                dest,
-                amount,
-                fee,
-                [0u8; 512],
-            )?;
-            app.authorize_orchard_bundle(tx)?
-        }
-        Address::Transparent(dest) => {
-            let main_height =
-                app.node.try_get_mainchain_tip_height()?.unwrap_or(0);
-            let spend_height =
-                app.node.try_get_height()?.map_or(0, |height| height + 1);
-            app.wallet.create_transparent_transaction(
-                &accumulator,
-                CoinSelectionHeights {
-                    main_height,
-                    spend_height,
-                },
-                dest,
-                amount,
-                fee,
-            )?
-        }
-    };
-    app.sign_and_send(tx)?;
-    Ok(())
+    memo: String,
+    task: Task<String>,
 }
 
 impl Transfer {
     fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        ui.add_sized((250., 10.), |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                let dest_edit = egui::TextEdit::singleline(&mut self.dest)
-                    .hint_text("destination address")
-                    .desired_width(150.);
-                ui.add(dest_edit);
-            })
-            .response
-        });
-        ui.add_sized((110., 10.), |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                let amount_edit = egui::TextEdit::singleline(&mut self.amount)
-                    .hint_text("amount")
-                    .desired_width(80.);
-                ui.add(amount_edit);
-                ui.label("BTC");
-            })
-            .response
-        });
-        ui.add_sized((110., 10.), |ui: &mut egui::Ui| {
-            ui.horizontal(|ui| {
-                let fee_edit = egui::TextEdit::singleline(&mut self.fee)
-                    .hint_text("fee")
-                    .desired_width(80.);
-                ui.add(fee_edit);
-                ui.label("BTC");
-            })
-            .response
-        });
-        let dest: Option<Address> = self.dest.parse().ok();
-        let amount = bitcoin::Amount::from_str_in(
-            &self.amount,
-            bitcoin::Denomination::Bitcoin,
+        ui.add(
+            egui::TextEdit::singleline(&mut self.dest)
+                .hint_text("destination address")
+                .desired_width(250.),
         );
-        let fee = bitcoin::Amount::from_str_in(
-            &self.fee,
-            bitcoin::Denomination::Bitcoin,
+        amount_edit(ui, &mut self.amount, "amount");
+        amount_edit(ui, &mut self.fee, "fee");
+        ui.add(
+            egui::TextEdit::singleline(&mut self.memo)
+                .hint_text("memo, only visible to the recipient (optional)")
+                .desired_width(250.),
         );
+        let dest = self.dest.trim().parse::<ShieldedAddress>().ok();
+        let amount = self.amount.parse::<Amount>().ok();
+        let fee = self.fee.parse::<Amount>().ok();
+        let memo = encode_memo(&self.memo).ok();
+        let input = app.zip(dest).zip(amount).zip(fee).zip(memo);
         if ui
             .add_enabled(
-                app.is_some()
-                    && dest.is_some()
-                    && amount.is_ok()
-                    && fee.is_ok(),
-                egui::Button::new("transfer"),
+                input.is_some() && !self.task.is_running(),
+                Button::new("transfer"),
             )
             .clicked()
+            && let Some(((((app, dest), value), fee), memo)) = input
         {
-            if let Err(err) = create_transfer(
-                app.unwrap(),
-                dest.expect("should not happen"),
-                amount.expect("should not happen"),
-                fee.expect("should not happen"),
-            ) {
-                tracing::error!("{err:#}");
-            } else {
-                *self = Self::default();
-            }
+            let payment = Payment {
+                address: dest,
+                value,
+                memo,
+            };
+            self.dest.clear();
+            self.amount.clear();
+            self.memo.clear();
+            self.task.start(app, move |app| {
+                let txid = app.send(Some(payment), None, fee)?;
+                Ok(format!("Sent transaction {txid}"))
+            });
+        }
+        if let Some(message) = self.task.show(ui) {
+            ui.monospace_selectable_multiline(message.as_str());
         }
     }
 }
 
-#[derive(Debug)]
-struct Addresses {
-    shielded: anyhow::Result<ShieldedAddress>,
-    transparent: anyhow::Result<TransparentAddress>,
-}
-
-impl Addresses {
-    fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        ui.label("Shielded address");
-        match &self.shielded {
-            Ok(address) => {
-                ui.monospace_selectable_singleline(false, address.to_string());
-            }
-            Err(err) => {
-                ui.monospace_selectable_multiline(format!("{err:#}"));
-            }
-        }
-        if ui
-            .add_enabled(app.is_some(), Button::new("generate"))
-            .clicked()
-        {
-            self.shielded = (|| {
-                let app = app.unwrap();
-                let mut rwtxn = app.wallet.env().write_txn()?;
-                let res = app.wallet.get_new_orchard_address(&mut rwtxn)?;
-                rwtxn.commit()?;
-                Ok::<_, thunder_orchard::wallet::Error>(res)
-            })()
-            .map_err(anyhow::Error::from)
-        }
-        ui.label("Transparent address");
-        match &self.transparent {
-            Ok(address) => {
-                ui.monospace_selectable_singleline(false, address.to_string());
-            }
-            Err(err) => {
-                ui.monospace_selectable_multiline(format!("{err:#}"));
-            }
-        }
-        if ui
-            .add_enabled(app.is_some(), Button::new("generate"))
-            .clicked()
-        {
-            self.transparent = (|| {
-                let app = app.unwrap();
-                let mut rwtxn = app.wallet.env().write_txn()?;
-                let res = app.wallet.get_new_transparent_address(&mut rwtxn)?;
-                rwtxn.commit()?;
-                Ok::<_, thunder_orchard::wallet::Error>(res)
-            })()
-            .map_err(anyhow::Error::from)
-        }
-    }
-}
-
-#[derive(Debug)]
 struct Receive {
-    addresses: Option<anyhow::Result<Addresses>>,
+    address: Option<anyhow::Result<ShieldedAddress>>,
 }
 
 impl Receive {
     fn new(app: Option<&App>) -> Self {
-        let Some(app) = app else {
-            return Self { addresses: None };
-        };
-        let addresses = (|| {
-            let mut rwtxn = app.wallet.env().write_txn()?;
-            let shielded =
-                app.wallet.get_or_generate_last_orchard_address(&mut rwtxn);
-            let transparent = app
-                .wallet
-                .get_or_generate_last_transparent_address(&mut rwtxn);
-            let addresses = Addresses {
-                shielded: shielded.map_err(anyhow::Error::from),
-                transparent: transparent.map_err(anyhow::Error::from),
-            };
-            rwtxn.commit()?;
-            Ok::<_, thunder_orchard::wallet::Error>(addresses)
-        })()
-        .map_err(anyhow::Error::from)
-        .inspect_err(|err| tracing::error!("{err:#}"));
-        Self {
-            addresses: Some(addresses),
-        }
+        // The address is generated later, if there is no seed yet
+        let address = app
+            .filter(|app| app.wallet.has_seed().unwrap_or(false))
+            .map(Self::get_last_address);
+        Self { address }
+    }
+
+    fn get_last_address(app: &App) -> anyhow::Result<ShieldedAddress> {
+        Ok(app.wallet.get_or_generate_last_address()?)
     }
 
     fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        match &mut self.addresses {
-            Some(Ok(addresses)) => {
-                addresses.show(app, ui);
+        let Some(app) = app else {
+            return;
+        };
+        let address = self
+            .address
+            .get_or_insert_with(|| Self::get_last_address(app));
+        match address {
+            Ok(address) => {
+                ui.monospace_selectable_multiline(address.to_string());
             }
-            Some(Err(err)) => {
+            Err(err) => {
                 ui.monospace_selectable_multiline(format!("{err:#}"));
             }
-            None => (),
+        }
+        if ui.button("generate").clicked() {
+            *address =
+                app.wallet.get_new_address().map_err(anyhow::Error::from);
         }
     }
 }
 
-#[derive(Debug)]
 pub(super) struct TransferReceive {
     transfer: Transfer,
     receive: Receive,

@@ -1,6 +1,6 @@
 use std::{
     collections::{HashMap, HashSet, hash_map},
-    net::{IpAddr, Ipv4Addr, SocketAddr},
+    net::{IpAddr, SocketAddr},
     sync::Arc,
 };
 
@@ -10,22 +10,16 @@ use heed::types::{SerdeBincode, Unit};
 use hickory_resolver::TokioResolver;
 use parking_lot::RwLock;
 use quinn::{ClientConfig, Endpoint, ServerConfig};
-use sneed::{
-    DatabaseUnique, DbError, Env, EnvError, RwTxn, RwTxnError, UnitKey,
-};
+use sneed::{DatabaseUnique, DbError, EnvError, RwTxn, RwTxnError, UnitKey};
 use tokio_stream::StreamNotifyClose;
 use tracing::instrument;
 
 use crate::{
-    archive::Archive,
-    state::State,
+    chain::Chain,
+    db::MIN_DB_VERSION,
     types::{
-        AuthorizedTransaction, Network, VERSION, Version,
-        authorization::BatchVerificationContext,
-        net::{
-            DEFAULT_PORT, Peer, PeerAddress, PeerConnectionStatus,
-            ResolvedPeerAddress,
-        },
+        Transaction, VERSION, Version,
+        net::{Peer, PeerAddress, PeerConnectionStatus, ResolvedPeerAddress},
     },
     util::ErrorChain,
 };
@@ -40,8 +34,7 @@ use peer::{
 };
 pub use peer::{
     ConnectionError as PeerConnectionError, Info as PeerConnectionInfo,
-    InternalMessage as PeerConnectionMessage, MIN_PEER_VERSION, PeerStateId,
-    Request as PeerRequest, ResponseMessage as PeerResponse,
+    InternalMessage as PeerConnectionMessage, MIN_PEER_VERSION,
     message as peer_message,
 };
 
@@ -164,65 +157,6 @@ pub fn make_server_endpoint(
 pub type PeerInfoRx =
     mpsc::UnboundedReceiver<(SocketAddr, Option<PeerConnectionInfo>)>;
 
-mod mainnet_seed_peer_addr {
-    use crate::types::net::{DEFAULT_PORT, PeerAddress};
-
-    pub const DRIVECHA_IN: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.drivecha.in"),
-        port: DEFAULT_PORT,
-    };
-    pub const ECASH_EU_COM: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.eu.com"),
-        port: DEFAULT_PORT,
-    };
-    // seed.beta.ecash.ninja
-    pub const ECASH_NINJA: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("seed.ecash.ninja"),
-        port: DEFAULT_PORT,
-    };
-}
-const MAINNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
-    use mainnet_seed_peer_addr::{DRIVECHA_IN, ECASH_EU_COM, ECASH_NINJA};
-    &[DRIVECHA_IN, ECASH_EU_COM, ECASH_NINJA]
-};
-
-const SIGNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
-    const SIGNET_MINING_SERVER: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Ipv4(Ipv4Addr::new(172, 105, 148, 135)),
-        port: DEFAULT_PORT,
-    };
-    const BIP300_XYZ: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("thunder.bip300.xyz"),
-        port: DEFAULT_PORT,
-    };
-    &[SIGNET_MINING_SERVER, BIP300_XYZ]
-};
-
-const FORKNET_SEED_PEER_ADDRS: &[PeerAddress<&'static str>] = {
-    const BIP300_XYZ: PeerAddress<&'static str> = PeerAddress {
-        host: url::Host::Domain("explorer.bip300.xyz"),
-        port: DEFAULT_PORT,
-    };
-    &[
-        BIP300_XYZ,
-        PeerAddress {
-            host: url::Host::Ipv4(Ipv4Addr::new(157, 180, 8, 224)),
-            port: DEFAULT_PORT,
-        },
-    ]
-};
-
-const fn seed_peer_addrs(
-    network: Network,
-) -> &'static [PeerAddress<&'static str>] {
-    match network {
-        Network::Mainnet => MAINNET_SEED_PEER_ADDRS,
-        Network::Forknet => FORKNET_SEED_PEER_ADDRS,
-        Network::Regtest => &[],
-        Network::Signet => SIGNET_SEED_PEER_ADDRS,
-    }
-}
-
 pub async fn resolve_peer_address<S>(
     dns_resolver: &TokioResolver,
     peer_addr: PeerAddress<S>,
@@ -283,24 +217,13 @@ impl DialKnownPeersHandle {
     }
 }
 
-// Keep track of peer state
-// Exchange metadata
-// Bulk download
-// Propagation
-//
-// Initial block download
-//
-// 1. Download headers
-// 2. Download blocks
-// 3. Update the state
 #[derive(Clone)]
 pub struct Net {
     pub server: Endpoint,
-    archive: Archive,
-    pub(crate) batch_verification_ctxt: BatchVerificationContext,
+    chain: Chain,
     pub dns_resolver: Arc<TokioResolver>,
     magic_bytes: peer_message::MagicBytes,
-    state: State,
+    sync_permits: Arc<tokio::sync::Semaphore>,
     active_peers: Arc<RwLock<HashMap<SocketAddr, PeerConnectionHandle>>>,
     // None indicates that the stream has ended
     peer_info_tx:
@@ -370,11 +293,10 @@ impl Net {
     #[instrument(skip_all, fields(addr), err(Debug))]
     pub fn connect_peer(
         &self,
-        env: Env<heed::WithoutTls>,
         resolved_addr: ResolvedPeerAddress,
     ) -> Result<(), error::ConnectPeer> {
         {
-            let mut rwtxn = env.write_txn()?;
+            let mut rwtxn = self.chain.env().write_txn()?;
             self.known_peers.put(
                 &mut rwtxn,
                 &resolved_addr.as_peer_address().to_owned(),
@@ -413,12 +335,10 @@ impl Net {
             self.server.connect(addr, server_name)?
         };
         let connection_ctxt = PeerConnectionCtxt {
-            env,
-            archive: self.archive.clone(),
-            batch_verification_ctxt: self.batch_verification_ctxt,
+            chain: self.chain.clone(),
             magic_bytes: self.magic_bytes,
             resolved_address: resolved_addr,
-            state: self.state.clone(),
+            sync_permits: self.sync_permits.clone(),
         };
 
         let (connection_handle, info_rx) =
@@ -457,7 +377,6 @@ impl Net {
 
     async fn dial_known_peer(
         &self,
-        env: Env<heed::WithoutTls>,
         peer_addr: PeerAddress,
     ) -> Result<(), error::DialKnownPeer> {
         tracing::trace!("connecting to already known peer at {peer_addr}");
@@ -465,58 +384,31 @@ impl Net {
             resolve_peer_address(&self.dns_resolver, peer_addr)
                 .await
                 .map_err(error::DialKnownPeer::DnsResolve)?;
-        let () = self.connect_peer(env, resolved_peer_addr)?;
+        let () = self.connect_peer(resolved_peer_addr)?;
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         runtime: &tokio::runtime::Handle,
-        env: &Env<heed::WithoutTls>,
-        archive: Archive,
-        batch_verification_ctxt: BatchVerificationContext,
+        chain: Chain,
         magic_bytes_override: Option<peer_message::MagicBytes>,
-        network: Network,
-        state: State,
         bind_addr: SocketAddr,
         add_peers: HashSet<PeerAddress>,
         server_names: HashSet<String>,
     ) -> Result<(Self, PeerInfoRx, DialKnownPeersHandle), Error> {
         let (server, _) = make_server_endpoint(bind_addr, server_names)?;
         let active_peers = Arc::new(RwLock::new(HashMap::new()));
+        let env = chain.env();
         let mut rwtxn = env.write_txn()?;
         let known_peers =
-            match DatabaseUnique::open(env, &rwtxn, "known_peers")? {
-                Some(known_peers) => known_peers,
-                None => {
-                    let known_peers =
-                        DatabaseUnique::create(env, &mut rwtxn, "known_peers")?;
-                    for seed_peer_addr in seed_peer_addrs(network) {
-                        let seed_peer_addr =
-                            PeerAddress::to_owned(seed_peer_addr);
-                        known_peers.put(
-                            &mut rwtxn,
-                            &(seed_peer_addr.to_owned()),
-                            &(),
-                        )?;
-                    }
-                    known_peers
-                }
-            };
+            DatabaseUnique::create(env, &mut rwtxn, "known_peers")?;
         for peer in add_peers {
             known_peers.put(&mut rwtxn, &peer, &())?;
         }
         let version = DatabaseUnique::create(env, &mut rwtxn, "net_version")?;
         if let Some(db_version) = version.try_get(&rwtxn, &())?
-            && (db_version
-                < (Version {
-                    major: 0,
-                    minor: 17,
-                    patch: 6,
-                })
-                || db_version > *VERSION)
+            && (db_version < MIN_DB_VERSION || db_version > *VERSION)
         {
-            // types for `known_peers` db changed in v0.17.6
             return Err(Error::IncompatibleVersion {
                 version: db_version,
                 db_path: env.path().to_path_buf(),
@@ -524,8 +416,10 @@ impl Net {
         }
         version.put(&mut rwtxn, &(), &*VERSION)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
-        let magic_bytes = magic_bytes_override
-            .unwrap_or_else(|| peer_message::magic_bytes(network));
+        let magic_bytes = magic_bytes_override.unwrap_or_else(|| {
+            let main_chain = chain.main_chain();
+            peer_message::magic_bytes(main_chain.network(), main_chain.slot())
+        });
         let dns_resolver = {
             let builder = hickory_resolver::Resolver::builder_tokio()
                 .map_err(Error::BuildDnsResolver)?;
@@ -535,11 +429,10 @@ impl Net {
         let (peer_info_tx, peer_info_rx) = mpsc::unbounded();
         let net = Net {
             server,
-            archive,
-            batch_verification_ctxt,
+            chain: chain.clone(),
             dns_resolver,
             magic_bytes,
-            state,
+            sync_permits: peer::sync_permits(),
             active_peers,
             peer_info_tx,
             known_peers: known_peers.clone(),
@@ -556,12 +449,11 @@ impl Net {
         let dial_known_peers_handle = {
             let mut join_map = tokio_util::task::JoinMap::new();
             for peer_addr in known_peers {
-                let env = Env::clone(env);
                 let net = net.clone();
                 join_map.spawn_on(
                     peer_addr.clone(),
                     async move {
-                        net.dial_known_peer(env, peer_addr)
+                        net.dial_known_peer(peer_addr)
                             .await
                             .inspect_err(|err| tracing::error!(message = %ErrorChain::new(err)))
                     },
@@ -577,7 +469,6 @@ impl Net {
     /// and a new peer was added.
     pub async fn accept_incoming(
         &self,
-        env: Env<heed::WithoutTls>,
     ) -> Result<Option<SocketAddr>, error::AcceptConnection> {
         tracing::debug!(
             "accept incoming: listening for connections on `{}`",
@@ -620,12 +511,10 @@ impl Net {
         }
         tracing::info!(%addr, "connected to new peer");
         let connection_ctxt = PeerConnectionCtxt {
-            env,
-            archive: self.archive.clone(),
-            batch_verification_ctxt: self.batch_verification_ctxt,
+            chain: self.chain.clone(),
             magic_bytes: self.magic_bytes,
             resolved_address: addr.into(),
-            state: self.state.clone(),
+            sync_permits: self.sync_permits.clone(),
         };
         let (connection_handle, info_rx) =
             peer::handle(connection_ctxt, connection);
@@ -644,39 +533,8 @@ impl Net {
         Ok(Some(addr))
     }
 
-    /// Attempt to push an internal message to the specified peer
-    /// Returns `true` if successful
-    pub fn push_internal_message(
-        &self,
-        message: PeerConnectionMessage,
-        addr: SocketAddr,
-    ) -> bool {
-        let active_peers_read = self.active_peers.read();
-        let Some(peer_connection_handle) = active_peers_read.get(&addr) else {
-            let err = Error::MissingPeerConnection(addr);
-            tracing::warn!("{:#}", ErrorChain::new(&err));
-            return false;
-        };
-
-        if let Err(send_err) = peer_connection_handle
-            .internal_message_tx
-            .unbounded_send(message)
-        {
-            let message = send_err.into_inner();
-            tracing::warn!(
-                "Failed to push internal message to peer connection {addr}: {message:?}"
-            );
-            return false;
-        }
-        true
-    }
-
     /// Push a tx to all active peers, except those in the provided set
-    pub fn push_tx(
-        &self,
-        exclude: HashSet<SocketAddr>,
-        tx: &AuthorizedTransaction,
-    ) {
+    pub fn push_tx(&self, exclude: HashSet<SocketAddr>, tx: &Transaction) {
         self.active_peers
             .read()
             .iter()
@@ -689,14 +547,14 @@ impl Net {
                     }
                     PeerConnectionStatus::Connected => {}
                 }
-                let request: PeerRequest = peer::message::PushTransactionRequest {
-                    transaction: Box::new(tx.clone()),
-                }.into();
+                let message = PeerConnectionMessage::PushTransaction(
+                    Box::new(tx.clone()),
+                );
                 if let Err(_send_err) = peer_connection_handle
                     .internal_message_tx
-                    .unbounded_send(request.into())
+                    .unbounded_send(message)
                 {
-                    let txid = tx.transaction.txid();
+                    let txid = tx.txid();
                     tracing::warn!("Failed to push tx {txid} to peer at {addr}")
                 }
             })

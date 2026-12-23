@@ -1,9 +1,16 @@
 pub mod archive;
+pub mod bundle;
+pub mod chain;
+pub mod consensus;
+pub mod db;
+pub mod mainchain;
 pub mod mempool;
 pub mod miner;
 pub mod net;
 pub mod node;
 pub mod state;
+#[cfg(test)]
+mod test_util;
 pub mod types;
 pub mod util;
 pub mod wallet;

@@ -1,101 +1,60 @@
 use eframe::egui::{self, Button};
-use thunder_orchard::types::proto::mainchain;
+use thunder_orchard::{chain, mainchain::Tip, types::Amount};
 
-use crate::{app::App, gui::util::UiExt};
+use crate::{
+    app::App,
+    gui::util::{Task, UiExt as _, show_amount},
+};
 
-#[derive(Clone, Debug)]
 struct Inner {
-    mainchain_tip_info: mainchain::BlockHeaderInfo,
-    sidechain_wealth: bitcoin::Amount,
+    tip: Tip,
+    wealth: Amount,
 }
 
+#[derive(Default)]
 pub(super) struct Info {
-    promise: Option<poll_promise::Promise<anyhow::Result<Inner>>>,
-    last_value: Option<anyhow::Result<Inner>>,
+    inner: Task<Inner>,
 }
 
 impl Info {
-    pub fn new(app: Option<&App>) -> Self {
-        let mut this = Self {
-            promise: None,
-            last_value: None,
-        };
-        if let Some(app) = app {
-            this.refresh_parent_chain_info(app);
-        }
-        this
-    }
-
-    fn refresh_parent_chain_info(&mut self, app: &App) {
-        let app = app.clone();
-        self.promise = Some(poll_promise::Promise::spawn_async(async move {
-            let mainchain_tip_info = app
-                .node
-                .with_cusf_mainchain(|cusf_mainchain| cusf_mainchain.clone())
-                .get_chain_tip()
-                .await?;
-            let sidechain_wealth = app.node.get_sidechain_wealth()?;
-            Ok(Inner {
-                mainchain_tip_info,
-                sidechain_wealth,
-            })
-        }));
+    fn refresh(&mut self, app: &App) {
+        self.inner.start(app, |app| {
+            let chain = app.node.chain();
+            let tip = chain.main_chain().tip()?;
+            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
+            let wealth = chain.state().get_pool_value(&rotxn)?;
+            Ok(Inner { tip, wealth })
+        });
     }
 
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
-        if let Some(result) = self.promise.as_ref().and_then(|p| p.ready()) {
-            self.last_value = Some(match result {
-                Ok(inner) => Ok(inner.clone()),
-                Err(err) => Err(anyhow::anyhow!("{err:#}")),
-            });
-            self.promise = None;
-        }
-
-        ui.horizontal(|ui| {
-            let is_refreshing = self.promise.is_some();
-            if ui
-                .add_enabled(
-                    app.is_some() && !is_refreshing,
-                    Button::new("Refresh"),
-                )
-                .clicked()
-            {
-                self.refresh_parent_chain_info(app.unwrap());
-            }
-            if is_refreshing {
-                ui.spinner();
-                ui.label("Refreshing parent chain info...");
-            }
-        });
-
-        let parent_chain_info = match self.last_value.as_ref() {
-            Some(Ok(parent_chain_info)) => parent_chain_info,
-            Some(Err(err)) => {
-                ui.monospace_selectable_multiline(format!("{err:#}"));
-                return;
-            }
-            None => return,
+        let Some(app) = app else {
+            return;
         };
-        ui.horizontal(|ui| {
-            ui.monospace("Mainchain tip hash: ");
-            ui.monospace_selectable_singleline(
-                true,
-                parent_chain_info.mainchain_tip_info.block_hash.to_string(),
-            )
-        });
-        ui.horizontal(|ui| {
-            ui.monospace("Mainchain tip height: ");
-            ui.monospace_selectable_singleline(
-                true,
-                parent_chain_info.mainchain_tip_info.height.to_string(),
-            )
-        });
-        ui.horizontal(|ui| {
-            ui.monospace("Sidechain wealth: ");
-            ui.monospace_selectable_singleline(
-                false,
-                parent_chain_info.sidechain_wealth.to_string(),
-            )
-        });
+        if self.inner.is_idle()
+            || ui
+                .add_enabled(!self.inner.is_running(), Button::new("Refresh"))
+                .clicked()
+        {
+            self.refresh(app);
+        }
+        let main_chain = app.node.chain().main_chain();
+        let mut rows = vec![
+            ("Network", main_chain.network().to_string()),
+            ("Drivechain slot", main_chain.slot().to_string()),
+        ];
+        if let Some(Inner { tip, wealth }) = self.inner.show(ui) {
+            rows.extend([
+                ("Scruple tip height", tip.main_ref.height.to_string()),
+                ("Scruple tip hash", tip.main_ref.hash.to_string()),
+                ("Sidechain wealth", show_amount(*wealth)),
+            ]);
+        }
+        for (title, value) in rows {
+            ui.horizontal(|ui| {
+                ui.monospace(format!("{title}: "));
+                ui.monospace_selectable_singleline(false, value);
+            });
+        }
     }
 }

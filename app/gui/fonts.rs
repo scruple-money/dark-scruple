@@ -35,5 +35,12 @@ pub static FONT_DEFINITIONS: LazyLock<FontDefinitions> = LazyLock::new(|| {
         .get_mut(&FontFamily::Monospace)
         .unwrap()
         .insert(1, "Noto Sans Mono Nerd Regular".to_owned());
+    // There is no default proportional font, as egui's default fonts are not
+    // enabled
+    fonts
+        .families
+        .get_mut(&FontFamily::Proportional)
+        .unwrap()
+        .insert(0, "Noto Sans Mono Nerd Regular".to_owned());
     fonts
 });

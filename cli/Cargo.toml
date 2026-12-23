@@ -8,7 +8,6 @@ version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-bitcoin = { workspace = true, features = ["serde"] }
 clap = { workspace = true, features = ["derive"] }
 http = { workspace = true }
 jsonrpsee = { workspace = true, features = ["http-client"] }
