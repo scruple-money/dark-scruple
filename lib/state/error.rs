@@ -88,6 +88,12 @@ pub enum InvalidBlock {
     PoolValue,
     #[error("time does not match the referenced scruple block")]
     Time,
+    #[error("the bundle contains the same withdrawal already ({0})")]
+    WithdrawalDuplicate(Txid),
+    #[error("more than one withdrawal in a block")]
+    WithdrawalLimit,
+    #[error("withdrawal {0} while another bundle is waiting to be paid")]
+    WithdrawalsClosed(Txid),
     #[error("invalid transaction {txid}")]
     Transaction {
         txid: Txid,

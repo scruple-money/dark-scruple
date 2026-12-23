@@ -24,7 +24,9 @@ impl Withdraw {
     fn show_form(&mut self, app: &App, ui: &mut egui::Ui) {
         ui.heading("Withdraw to scruple");
         ui.label(
-            "The scruple address and the amount of a withdrawal are public.",
+            "The scruple address and the amount of a withdrawal are public. \
+             Withdrawals that pay the highest fees are included first, once \
+             there is no other bundle waiting to be paid.",
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.receiver)
@@ -110,7 +112,10 @@ impl Withdraw {
                 self.proposal_view.show(app, output, ui);
             }
             Some(None) => {
-                ui.label("All withdrawals are approved already");
+                ui.label(
+                    "Nothing to propose: the bundle is approved already, or \
+                     can still get more withdrawals",
+                );
             }
             None => (),
         }

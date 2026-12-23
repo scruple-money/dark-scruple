@@ -16,8 +16,8 @@ use dark_scruple::{
     node::{self, FatalErrorTx, Node},
     pool,
     types::{
-        Amount, DepositAddress, PendingWithdrawal, Txid, Withdrawal,
-        wallet::ScrupleOutput,
+        Amount, DepositAddress, PendingWithdrawal, Transaction, Txid,
+        Withdrawal, wallet::ScrupleOutput,
     },
     wallet::{self, Payment, Wallet},
 };
@@ -217,14 +217,45 @@ impl App {
         withdrawal: Option<Withdrawal>,
         fee: Amount,
     ) -> Result<Txid, Error> {
+        self.send_with(|wallet| {
+            wallet.create_transaction(rand::rng(), payment, withdrawal, fee)
+        })
+    }
+
+    /// Replace one of our transactions in the mempool by one that does the
+    /// same, but pays a higher fee
+    pub fn bump_fee(&self, txid: Txid, fee: Amount) -> Result<Txid, Error> {
+        let chain = self.node.chain();
+        let original = {
+            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
+            chain
+                .mempool()
+                .try_get(&rotxn, txid)
+                .map_err(chain::Error::from)?
+                .ok_or(wallet::Error::NotReplaceable(txid))?
+        };
+        self.send_with(|wallet| wallet.bump_fee(rand::rng(), &original, fee))
+    }
+
+    /// Replace one of our transactions in the mempool by one that returns its
+    /// notes to the wallet
+    pub fn cancel_transaction(
+        &self,
+        txid: Txid,
+        fee: Amount,
+    ) -> Result<Txid, Error> {
+        self.send_with(|wallet| {
+            wallet.cancel_transaction(rand::rng(), txid, fee)
+        })
+    }
+
+    fn send_with<F>(&self, create: F) -> Result<Txid, Error>
+    where
+        F: FnOnce(&Wallet) -> Result<Transaction, wallet::Error>,
+    {
         let _guard = self.send_lock.lock();
         let () = self.wallet.sync(self.node.chain())?;
-        let transaction = self.wallet.create_transaction(
-            rand::rng(),
-            payment,
-            withdrawal,
-            fee,
-        )?;
+        let transaction = create(&self.wallet)?;
         let () = self
             .node
             .submit_transaction(&transaction)

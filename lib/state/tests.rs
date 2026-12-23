@@ -1,13 +1,16 @@
 use bytemuck::TransparentWrapper as _;
 use incrementalmerkletree::{Hashable, Level};
 
+use scruple::drivechain::MAX_BUNDLE;
+
 use crate::{
+    consensus::WITHDRAWAL_WINDOW,
     state::{InvalidAnchor, InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
     types::{
-        Amount, Coinbase, DepositAddress, Payout, PendingWithdrawal,
-        ScrupleAddress, Transaction, Txid, Withdrawal, authorization,
-        orchard as o,
+        Amount, Coinbase, DepositAddress, MainBlock, MainBlockHash, Payout,
+        PendingWithdrawal, ScrupleAddress, Transaction, Txid, Withdrawal,
+        authorization, orchard as o,
     },
 };
 
@@ -116,7 +119,7 @@ fn coinbase_cannot_claim_more_than_the_fees() {
 }
 
 #[test]
-fn bundle_stays_the_same_until_it_is_paid() {
+fn bundle_is_open_during_the_window() {
     let test = TestChain::new();
     let state = test.chain.state();
     let withdrawal = |receiver: u8| Withdrawal {
@@ -125,34 +128,6 @@ fn bundle_stays_the_same_until_it_is_paid() {
             hash: [receiver; 32],
         },
         payout: Amount::from_grains(9000),
-    };
-    // As if a transaction had added it
-    let withdraw = |receiver: u8| {
-        let mut rwtxn = test.chain.env().write_txn().unwrap();
-        let position = state
-            .next_withdrawal
-            .try_get(&rwtxn, &())
-            .unwrap()
-            .unwrap_or(0);
-        let pending = PendingWithdrawal {
-            txid: Txid([receiver; 32]),
-            height: 0,
-            withdrawal: withdrawal(receiver),
-        };
-        state
-            .pending_withdrawals
-            .put(&mut rwtxn, &position, &pending)
-            .unwrap();
-        state
-            .next_withdrawal
-            .put(&mut rwtxn, &(), &(position + 1))
-            .unwrap();
-        rwtxn.commit().unwrap();
-    };
-    let bundle = || {
-        let rotxn = test.chain.env().read_txn().unwrap();
-        let bundle = state.get_bundle(&rotxn).unwrap();
-        bundle.iter().map(|p| p.txid.0[0]).collect::<Vec<_>>()
     };
     let mine = |paid: &[u8]| {
         let payouts = paid
@@ -172,31 +147,110 @@ fn bundle_stays_the_same_until_it_is_paid() {
         test.try_mine(events, Coinbase::default(), Vec::new())
             .unwrap();
     };
-    mine(&[]);
-    assert!(bundle().is_empty());
+    // Mine a block as if it had a transaction with a withdrawal
+    let withdraw = |receiver: u8| {
+        let mut rwtxn = test.chain.env().write_txn().unwrap();
+        let position = state
+            .next_withdrawal
+            .try_get(&rwtxn, &())
+            .unwrap()
+            .unwrap_or(0);
+        let pending = PendingWithdrawal {
+            txid: Txid([receiver; 32]),
+            height: test.tip().map_or(0, |(height, _)| height + 1),
+            withdrawal: withdrawal(receiver),
+        };
+        state
+            .pending_withdrawals
+            .put(&mut rwtxn, &position, &pending)
+            .unwrap();
+        state
+            .next_withdrawal
+            .put(&mut rwtxn, &(), &(position + 1))
+            .unwrap();
+        rwtxn.commit().unwrap();
+        mine(&[]);
+    };
+    let bundle = || {
+        let rotxn = test.chain.env().read_txn().unwrap();
+        let bundle = state.get_bundle(&rotxn).unwrap();
+        bundle.iter().map(|p| p.txid.0[0]).collect::<Vec<_>>()
+    };
+    let is_open = || {
+        let rotxn = test.chain.env().read_txn().unwrap();
+        state.accepts_withdrawals(&rotxn).unwrap()
+    };
+    let is_open_for_payouts = |receiver: u8| {
+        let rotxn = test.chain.env().read_txn().unwrap();
+        let Withdrawal { receiver, payout } = withdrawal(receiver);
+        let main_block = MainBlock {
+            height: 0,
+            prev_hash: MainBlockHash([0; 32]),
+            timestamp: 0,
+            deposits: Vec::new(),
+            payouts: vec![Payout {
+                receiver,
+                value: payout,
+            }],
+        };
+        let height = test.tip().unwrap().0 + 1;
+        state
+            .get_open_bundle(
+                &rotxn,
+                height,
+                &[(MainBlockHash([1; 32]), main_block)],
+            )
+            .unwrap()
+            .is_some()
+    };
+    assert!(is_open());
+    // Nothing happens until the first withdrawal
+    for _ in 0..WITHDRAWAL_WINDOW + 1 {
+        mine(&[]);
+    }
+    assert!(is_open());
+
+    // The window includes the block that opens it
     withdraw(1);
     withdraw(2);
+    for _ in 2..WITHDRAWAL_WINDOW {
+        assert!(bundle().is_empty());
+        assert!(is_open());
+        mine(&[]);
+    }
+    assert_eq!(bundle(), [1, 2]);
+    assert!(!is_open());
+    test.disconnect_tip();
+    assert!(bundle().is_empty());
+    assert!(is_open());
+    mine(&[]);
+    // It stays the same until everything is paid
     mine(&[]);
     assert_eq!(bundle(), [1, 2]);
-    // Later withdrawals wait for the next bundle
-    withdraw(3);
-    withdraw(4);
-    withdraw(3);
-    mine(&[]);
-    assert_eq!(bundle(), [1, 2]);
-    // Whatever was paid must not be paid again
+    assert!(!is_open_for_payouts(1));
     mine(&[1]);
     assert_eq!(bundle(), [2]);
-    // Paying the bundle picks the next one, without duplicates
+    assert!(!is_open());
+    // A block that learns about the last payout can open the next bundle
+    assert!(is_open_for_payouts(2));
     mine(&[2]);
-    assert_eq!(bundle(), [3, 4]);
-    mine(&[3, 4]);
-    assert_eq!(bundle(), [3]);
-    mine(&[3]);
     assert!(bundle().is_empty());
-    // Reorgs restore earlier bundles
-    for expected in [vec![3], vec![3, 4], vec![2], vec![1, 2], vec![1, 2]] {
-        test.disconnect_tip();
-        assert_eq!(bundle(), expected);
+    assert!(is_open());
+
+    // A full bundle does not wait for the end of the window
+    let full: Vec<u8> = (1..=MAX_BUNDLE as u8).collect();
+    for receiver in &full {
+        assert!(bundle().is_empty());
+        assert!(is_open());
+        withdraw(*receiver);
     }
+    assert_eq!(bundle(), full);
+    assert!(!is_open());
+    // It does not get others, although the window is not over
+    mine(&[1]);
+    assert_eq!(bundle(), full[1..]);
+    assert!(!is_open());
+    // Reorgs restore earlier bundles
+    test.disconnect_tip();
+    assert_eq!(bundle(), full);
 }

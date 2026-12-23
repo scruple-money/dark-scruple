@@ -11,12 +11,13 @@ use sneed::{DatabaseUnique, RoTxn, RwTxn, UnitKey};
 
 use crate::{
     bundle,
-    consensus::MAX_BODY_SIZE,
+    consensus::{MAX_BODY_SIZE, WITHDRAWAL_WINDOW},
     db::{IncompatibleVersion, MIN_DB_VERSION},
     types::{
         Amount, AmountOverflowError, BlockHash, Body, Deposit, Header,
-        MIN_WITHDRAWAL_PAYOUT, MainBlock, MainBlockHash, PendingWithdrawal,
-        Transaction, Txid, VERSION, Version, orchard as types_orchard,
+        MIN_WITHDRAWAL_PAYOUT, MainBlock, MainBlockHash, Payout,
+        PendingWithdrawal, Transaction, Txid, VERSION, Version,
+        orchard as types_orchard,
     },
     util::Watchable,
 };
@@ -57,6 +58,12 @@ pub struct BlockEffects {
     pub settled: Vec<PendingWithdrawal>,
 }
 
+/// Whether a scruple payout is the one that a withdrawal waits for
+fn is_paid_by(pending: &PendingWithdrawal, payout: &Payout) -> bool {
+    pending.withdrawal.receiver == payout.receiver
+        && pending.withdrawal.payout == payout.value
+}
+
 /// What it takes to restore the state before a block
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Undo {
@@ -71,8 +78,9 @@ struct Undo {
 
 #[derive(Clone)]
 pub struct State {
-    /// Position in the queue after the current bundle, which consists of all
-    /// pending withdrawals before that
+    /// Position in the queue after the last complete bundle, which consists of
+    /// all pending withdrawals before that. Those after it belong to a bundle
+    /// that is still open.
     bundle_end: DatabaseUnique<UnitKey, SerdeBincode<u64>>,
     /// Effects of blocks in the active chain
     undo: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Undo>>,
@@ -195,8 +203,8 @@ impl State {
     }
 
     /// The withdrawals that scruple should pay next, oldest first. They stay
-    /// the same until scruple pays them, whatever else is added to the queue.
-    /// Empty only if there are no pending withdrawals.
+    /// the same until scruple pays them.
+    /// Empty if there are none, or if the next bundle is still open.
     pub fn get_bundle(
         &self,
         rotxn: &RoTxn,
@@ -210,9 +218,64 @@ impl State {
             .collect()?)
     }
 
-    /// Pick the next bundle if scruple paid all of the current one
-    fn update_bundle(&self, rwtxn: &mut RwTxn) -> Result<(), Error> {
-        if !self.get_bundle(rwtxn)?.is_empty() {
+    /// Whether a block at the specified height can add a withdrawal to an open
+    /// bundle that consists of `pending`
+    fn is_bundle_open(pending: &[PendingWithdrawal], height: u32) -> bool {
+        pending.len() < scruple::drivechain::MAX_BUNDLE
+            && pending.first().is_none_or(|first| {
+                height < first.height.saturating_add(WITHDRAWAL_WINDOW)
+            })
+    }
+
+    /// The withdrawals in the open bundle, to which a block on top of the tip
+    /// can add another one. `None` if it cannot.
+    ///
+    /// `main_blocks` are the scruple blocks that the block would apply.
+    pub fn get_open_bundle(
+        &self,
+        rotxn: &RoTxn,
+        height: u32,
+        main_blocks: &[(MainBlockHash, MainBlock)],
+    ) -> Result<Option<Vec<PendingWithdrawal>>, Error> {
+        let bundle_end = self.get_bundle_end(rotxn)?;
+        let mut pending: Vec<(u64, PendingWithdrawal)> =
+            self.pending_withdrawals.iter(rotxn)?.collect()?;
+        for payout in main_blocks.iter().flat_map(|(_, block)| &block.payouts) {
+            if let Some(idx) = pending
+                .iter()
+                .position(|(_, pending)| is_paid_by(pending, payout))
+            {
+                pending.remove(idx);
+            }
+        }
+        if pending.iter().any(|(position, _)| *position < bundle_end) {
+            return Ok(None);
+        }
+        let pending: Vec<_> =
+            pending.into_iter().map(|(_, pending)| pending).collect();
+        Ok(Self::is_bundle_open(&pending, height).then_some(pending))
+    }
+
+    /// Whether the next block can include a withdrawal, unless it learns about
+    /// more payouts
+    pub fn accepts_withdrawals(&self, rotxn: &RoTxn) -> Result<bool, Error> {
+        let height =
+            self.try_get_tip(rotxn)?.map_or(0, |(height, _)| height + 1);
+        Ok(self.get_open_bundle(rotxn, height, &[])?.is_some())
+    }
+
+    /// Complete the open bundle if no block after the one at the specified
+    /// height can add to it
+    fn update_bundle(
+        &self,
+        rwtxn: &mut RwTxn,
+        height: u32,
+    ) -> Result<(), Error> {
+        if self
+            .get_open_bundle(rwtxn, height.saturating_add(1), &[])?
+            .is_some()
+            || !self.get_bundle(rwtxn)?.is_empty()
+        {
             return Ok(());
         }
         let (positions, pending): (Vec<u64>, Vec<PendingWithdrawal>) = self
@@ -374,12 +437,10 @@ impl State {
         // Scruple's deposits and payouts come first
         for (main_block_hash, main_block) in main_blocks {
             for payout in &main_block.payouts {
-                let settled = self.pending_withdrawals.iter(rwtxn)?.find(
-                    |(_, pending)| {
-                        Ok(pending.withdrawal.receiver == payout.receiver
-                            && pending.withdrawal.payout == payout.value)
-                    },
-                )?;
+                let settled = self
+                    .pending_withdrawals
+                    .iter(rwtxn)?
+                    .find(|(_, pending)| Ok(is_paid_by(pending, payout)))?;
                 // The treasury also pays others
                 if let Some((position, withdrawal)) = settled {
                     self.pending_withdrawals.delete(rwtxn, &position)?;
@@ -418,6 +479,9 @@ impl State {
                 .map_err(InvalidBlock::CoinbaseBundle)?;
             let () = self.append_bundle(rwtxn, &mut frontier, bundle)?;
         }
+        // Payouts were applied already
+        let mut open_bundle = self.get_open_bundle(rwtxn, height, &[])?;
+        let mut has_withdrawal = false;
         let mut fees = Amount::ZERO;
         for transaction in transactions {
             let txid = transaction.txid();
@@ -443,6 +507,16 @@ impl State {
                 &transaction.orchard_bundle,
             )?;
             if let Some(withdrawal) = transaction.withdrawal {
+                if std::mem::replace(&mut has_withdrawal, true) {
+                    return Err(InvalidBlock::WithdrawalLimit.into());
+                }
+                let bundle = open_bundle
+                    .take()
+                    .ok_or(InvalidBlock::WithdrawalsClosed(txid))?;
+                // Scruple only pays distinct outputs
+                if bundle.iter().any(|other| other.withdrawal == withdrawal) {
+                    return Err(InvalidBlock::WithdrawalDuplicate(txid).into());
+                }
                 self.pending_withdrawals.put(
                     rwtxn,
                     &next_withdrawal,
@@ -469,7 +543,7 @@ impl State {
             .ok_or(InvalidBlock::from(AmountOverflowError))?;
         self.next_withdrawal.put(rwtxn, &(), &next_withdrawal)?;
         self.pool_value.put(rwtxn, &(), &pool_value)?;
-        self.update_bundle(rwtxn)?;
+        self.update_bundle(rwtxn, height)?;
         Ok((frontier, undo))
     }
 

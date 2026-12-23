@@ -1,7 +1,10 @@
 use crate::{
+    chain::SubmitTransactionError,
+    consensus::WITHDRAWAL_WINDOW,
+    mempool::Rejected,
     state::{InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
-    types::{Amount, Coinbase, Deposit, Payout, Withdrawal},
+    types::{Amount, Coinbase, Deposit, Payout, Transaction, Withdrawal},
     wallet::{
         ANCHOR_DEPTH, DEPOSIT_LOOKAHEAD, Error, NoteOrigin, Payment, Wallet,
     },
@@ -105,7 +108,7 @@ fn lifecycle() {
             memo
         },
     };
-    let fee = Amount::from_grains(10);
+    let fee = Amount::from_grains(10_000);
     assert!(matches!(
         alice.create_transaction(&mut rng, Some(payment.clone()), None, fee),
         Err(Error::NotEnoughFunds)
@@ -124,13 +127,13 @@ fn lifecycle() {
     assert_eq!(balance(&alice), (100_000, 0));
     assert_eq!(bob.get_unconfirmed_notes().unwrap()[0].memo, b"hello");
     let before_transfer = test.summary();
-    let coinbase = test.coinbase(miner.get_internal_address().unwrap(), 10);
+    let coinbase = test.coinbase(miner.get_internal_address().unwrap(), 10_000);
     test.try_mine(MainEvents::default(), coinbase, vec![transfer.clone()])
         .unwrap();
     sync();
-    assert_eq!(balance(&alice).0, 69_990);
+    assert_eq!(balance(&alice).0, 60_000);
     assert_eq!(balance(&bob).0, 30_000);
-    assert_eq!(balance(&miner).0, 10);
+    assert_eq!(balance(&miner).0, 10_000);
     assert!(bob.get_unconfirmed_notes().unwrap().is_empty());
     let [note] = &bob.get_notes().unwrap()[..] else {
         panic!("expected a single note")
@@ -176,9 +179,9 @@ fn lifecycle() {
     )
     .unwrap();
     sync();
-    assert_eq!(balance(&bob).0, 9_990);
+    assert_eq!(balance(&bob).0, 0);
     let with_pending = test.summary();
-    assert_eq!(with_pending.1, Amount::from_grains(79_990));
+    assert_eq!(with_pending.1, Amount::from_grains(70_000));
     assert_eq!(with_pending.2, 1);
     // A payout of a different amount belongs to someone else
     let payout = |value| MainEvents {
@@ -217,4 +220,209 @@ fn lifecycle() {
     assert_eq!(test.summary(), initial);
     sync();
     assert_eq!(balance(&alice), (0, 0));
+}
+
+/// Withdrawals compete for the next bundle, and can be replaced
+#[test]
+fn withdrawals_compete_in_the_mempool() {
+    let mut rng = rand::rng();
+    let test = TestChain::new();
+    let alice = test.new_wallet("alice", 1);
+    for _ in 0..3 {
+        test.try_mine(deposit(&alice, 100_000), Coinbase::default(), vec![])
+            .unwrap();
+    }
+    test.mine_empty(ANCHOR_DEPTH as usize);
+    let sync = || alice.sync(&test.chain).unwrap();
+    let grains = Amount::from_grains;
+    let submit = |transaction: &Transaction| {
+        let res = test.chain.submit_transaction(transaction);
+        sync();
+        match res {
+            Ok(is_new) => {
+                assert!(is_new);
+                Ok(())
+            }
+            Err(SubmitTransactionError::Rejected(err)) => Err(err),
+            Err(err) => panic!("{err:?}"),
+        }
+    };
+    let in_mempool = |transaction: &Transaction| {
+        let rotxn = test.chain.env().read_txn().unwrap();
+        test.chain
+            .mempool()
+            .contains(&rotxn, transaction.txid())
+            .unwrap()
+    };
+    let mine = |transactions: &[&Transaction]| {
+        test.try_mine(
+            MainEvents::default(),
+            Coinbase::default(),
+            transactions.iter().copied().cloned().collect(),
+        )
+        .map(|_| sync())
+    };
+    let withdrawal = |receiver: u8| Withdrawal {
+        receiver: crate::types::ScrupleAddress {
+            version: 1,
+            hash: [receiver; 32],
+        },
+        payout: grains(20_000),
+    };
+    sync();
+
+    // Blocks can include withdrawals, so only a higher fee replaces one
+    let cheap = alice
+        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(9000))
+        .unwrap();
+    assert!(matches!(submit(&cheap), Err(Rejected::MinRelayFee { .. })));
+    let first = alice
+        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(10_000))
+        .unwrap();
+    submit(&first).unwrap();
+    let cancel = alice
+        .cancel_transaction(&mut rng, first.txid(), grains(9500))
+        .unwrap();
+    assert!(matches!(
+        submit(&cancel),
+        Err(Rejected::ReplacementFee { .. })
+    ));
+
+    let duplicate = alice
+        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(10_000))
+        .unwrap();
+    submit(&duplicate).unwrap();
+    let second = alice
+        .create_transaction(&mut rng, None, Some(withdrawal(2)), grains(30_000))
+        .unwrap();
+    submit(&second).unwrap();
+    // Every note is used
+    assert_eq!(balance(&alice), (300_000, 0));
+
+    // A block has a single withdrawal, and miners choose the highest fee
+    assert!(matches!(
+        mine(&[&first, &second]),
+        Err(InvalidBlock::WithdrawalLimit)
+    ));
+    let candidates = || {
+        [&first, &duplicate, &second]
+            .map(|tx| (tx.clone(), tx.get_fee().unwrap()))
+            .to_vec()
+    };
+    let (selected, fees) =
+        crate::chain::select_transactions(candidates(), Some(&[]));
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].txid(), second.txid());
+    assert_eq!(fees, grains(30_000));
+    let (selected, _) = crate::chain::select_transactions(candidates(), None);
+    assert!(selected.is_empty());
+    mine(&[&second]).unwrap();
+    mine(&[&first]).unwrap();
+    // A bundle cannot pay the same output twice
+    assert!(matches!(
+        mine(&[&duplicate]),
+        Err(InvalidBlock::WithdrawalDuplicate(_))
+    ));
+    test.mine_empty(WITHDRAWAL_WINDOW as usize - 2);
+    sync();
+    assert!(matches!(
+        mine(&[&duplicate]),
+        Err(InvalidBlock::WithdrawalsClosed(_))
+    ));
+
+    // Withdrawals wait in the mempool until the bundle is paid, and still need
+    // a higher fee in order to replace each other
+    assert!(in_mempool(&duplicate));
+    let same_fee = alice
+        .bump_fee(&mut rng, &duplicate, grains(10_000))
+        .unwrap();
+    assert!(matches!(
+        submit(&same_fee),
+        Err(Rejected::ReplacementFee { .. })
+    ));
+    let bumped = alice
+        .bump_fee(&mut rng, &duplicate, grains(20_000))
+        .unwrap();
+    assert_eq!(bumped.withdrawal, duplicate.withdrawal);
+    assert_eq!(bumped.get_fee().unwrap(), grains(20_000));
+    submit(&bumped).unwrap();
+    assert!(!in_mempool(&duplicate));
+    // Any fee cancels a withdrawal that cannot be included, for good
+    let cancel = alice
+        .cancel_transaction(&mut rng, bumped.txid(), grains(10_000))
+        .unwrap();
+    submit(&cancel).unwrap();
+    assert!(!in_mempool(&bumped));
+    assert!(matches!(
+        submit(&bumped),
+        Err(Rejected::WithdrawalsClosed { .. })
+    ));
+
+    // The block that settles the bundle can include the next withdrawal
+    let events = MainEvents {
+        deposits: Vec::new(),
+        payouts: [1, 2]
+            .map(|receiver| Payout {
+                receiver: withdrawal(receiver).receiver,
+                value: withdrawal(receiver).payout,
+            })
+            .to_vec(),
+    };
+    test.try_mine(events, Coinbase::default(), vec![bumped])
+        .unwrap();
+    sync();
+    assert_eq!(test.summary().2, 1);
+    assert!(!in_mempool(&cancel));
+}
+
+/// A replacement of a payment pays the same
+#[test]
+fn bump_payment() {
+    let mut rng = rand::rng();
+    let test = TestChain::new();
+    let alice = test.new_wallet("alice", 1);
+    let bob = test.new_wallet("bob", 2);
+    test.try_mine(deposit(&alice, 100_000), Coinbase::default(), vec![])
+        .unwrap();
+    test.mine_empty(ANCHOR_DEPTH as usize);
+    alice.sync(&test.chain).unwrap();
+    let mut memo = [0; 512];
+    memo[..5].copy_from_slice(b"hello");
+    let payment = Payment {
+        address: bob.get_new_address().unwrap(),
+        value: Amount::from_grains(30_000),
+        memo,
+    };
+    let original = alice
+        .create_transaction(
+            &mut rng,
+            Some(payment),
+            None,
+            Amount::from_grains(10_000),
+        )
+        .unwrap();
+    assert!(matches!(
+        alice.bump_fee(&mut rng, &original, Amount::from_grains(20_000)),
+        Err(Error::NotReplaceable(_))
+    ));
+    test.chain.submit_transaction(&original).unwrap();
+    alice.sync(&test.chain).unwrap();
+    let bumped = alice
+        .bump_fee(&mut rng, &original, Amount::from_grains(20_000))
+        .unwrap();
+    test.chain.submit_transaction(&bumped).unwrap();
+    // The original pays less
+    assert!(matches!(
+        test.chain.submit_transaction(&original),
+        Err(SubmitTransactionError::Rejected(
+            Rejected::ReplacementFeeRate { .. }
+        ))
+    ));
+    bob.sync(&test.chain).unwrap();
+    let [note] = &bob.get_unconfirmed_notes().unwrap()[..] else {
+        panic!("expected a single note")
+    };
+    assert_eq!(note.txid, bumped.txid());
+    assert_eq!(note.note.value(), Amount::from_grains(30_000));
+    assert_eq!(note.memo, b"hello");
 }

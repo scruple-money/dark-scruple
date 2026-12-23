@@ -2,11 +2,14 @@
 //!
 //! Scruple pays withdrawals in bundles of up to [`MAX_BUNDLE`] receivers, and
 //! scruple miners vote on them. This chain has a single bundle at any time,
-//! which is part of its state. It is picked from the front of the queue of
-//! pending withdrawals, and remains the same until scruple pays it. New
-//! withdrawals wait for the next bundle. Anyone can propose the bundle by
-//! paying scruple's proposal bond, which is returned alongside the bundle if
-//! the proposal has a refund key.
+//! which is part of its state. The first withdrawal opens it, and each of the
+//! blocks in the following window can add at most one more. Once the window is
+//! over, or the bundle is full, it remains the same until scruple pays it.
+//! Blocks cannot include withdrawals in the meantime, so they wait in the
+//! mempool, where they compete for the next bundle with their fees.
+//!
+//! Anyone can propose the bundle by paying scruple's proposal bond, which is
+//! returned alongside the bundle if the proposal has a refund key.
 //!
 //! Scruple miners only sweep a proposal, which makes it a candidate, while
 //! they vote for that very bundle. So vote for ours whether it is a candidate

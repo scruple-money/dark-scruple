@@ -26,7 +26,7 @@ use crate::{
     state::{self, InvalidBlock, InvalidTransaction, State},
     types::{
         Amount, Block, BlockHash, Body, Hash, Header, MainBlock, MainBlockHash,
-        MainRef, Transaction, authorization,
+        MainRef, PendingWithdrawal, Transaction, authorization,
     },
     util::ErrorChain,
 };
@@ -114,7 +114,7 @@ pub enum SubmitTransactionError {
     #[error(transparent)]
     Chain(#[from] Error),
     #[error(transparent)]
-    Conflict(#[from] mempool::NullifierDoubleSpent),
+    Rejected(#[from] mempool::Rejected),
     #[error("invalid transaction")]
     Invalid(#[from] InvalidTransaction),
 }
@@ -164,6 +164,57 @@ pub struct Chain {
     lock: Arc<Mutex<()>>,
 }
 
+/// Room for everything in a body that is not a transaction
+const RESERVED_BODY_SIZE: usize = 64 * 1024;
+
+/// Choose the valid transactions that pay the most, and return their total
+/// fees as well. `open_bundle` has the withdrawals of the bundle that the block
+/// can add one to, or is `None` if it cannot.
+pub(crate) fn select_transactions(
+    transactions: Vec<(Transaction, Amount)>,
+    open_bundle: Option<&[PendingWithdrawal]>,
+) -> (Vec<Transaction>, Amount) {
+    let (withdrawals, mut transactions): (Vec<_>, Vec<_>) = transactions
+        .into_iter()
+        .partition(|(transaction, _)| transaction.withdrawal.is_some());
+    if let Some(bundle) = open_bundle {
+        // Only one can be included, so its fee matters more than its size
+        let best = withdrawals
+            .into_iter()
+            .filter(|(transaction, _)| {
+                bundle.iter().all(|other| {
+                    Some(other.withdrawal) != transaction.withdrawal
+                })
+            })
+            .max_by_key(|(_, fee)| *fee);
+        transactions.extend(best);
+    }
+    let mut transactions: Vec<_> = transactions
+        .into_iter()
+        .map(|(transaction, fee)| {
+            let size = transaction.canonical_size().unwrap_or(usize::MAX);
+            (transaction, fee, size)
+        })
+        .collect();
+    // Miners prefer transactions that pay more for their size
+    transactions.sort_by_key(|(_, fee, size)| {
+        let rate = u128::from(fee.to_grains()) * 1_000_000 / *size as u128;
+        std::cmp::Reverse(rate)
+    });
+    let mut remaining_size = MAX_BODY_SIZE - RESERVED_BODY_SIZE;
+    let mut fees = Amount::ZERO;
+    let transactions = transactions
+        .into_iter()
+        .filter_map(|(transaction, fee, size)| {
+            let total_fees = fees.checked_add(fee)?;
+            remaining_size = remaining_size.checked_sub(size)?;
+            fees = total_fees;
+            Some(transaction)
+        })
+        .collect();
+    (transactions, fees)
+}
+
 impl Chain {
     pub const NUM_DBS: u32 =
         Archive::NUM_DBS + MemPool::NUM_DBS + State::NUM_DBS;
@@ -173,9 +224,6 @@ impl Chain {
     const BLOCKS_AFTER_MAX_SIZE: u64 = MAX_BODY_SIZE as u64;
 
     const BLOCKS_AFTER_MAX_LEN: usize = 500;
-
-    /// Room for everything in a body that is not a transaction
-    const RESERVED_BODY_SIZE: usize = 64 * 1024;
 
     pub fn new(
         env: Env<heed::WithoutTls>,
@@ -552,14 +600,18 @@ impl Chain {
         rwtxn: &mut RwTxn,
         disconnected: Vec<Transaction>,
     ) -> Result<(), Error> {
+        let accepts_withdrawals = self.state.accepts_withdrawals(rwtxn)?;
         for transaction in disconnected {
             if self
                 .state
                 .validate_transaction(rwtxn, &transaction)?
                 .is_ok()
             {
-                let _: Result<bool, _> =
-                    self.mempool.insert(rwtxn, &transaction)?;
+                let _: Result<bool, _> = self.mempool.insert(
+                    rwtxn,
+                    &transaction,
+                    accepts_withdrawals,
+                )?;
             }
         }
         for transaction in self.mempool.take_all(rwtxn)? {
@@ -749,6 +801,16 @@ impl Chain {
                 .state
                 .validate_transaction(&rotxn, transaction)
                 .map_err(Error::from)??;
+            let _conflicts = self
+                .mempool
+                .check_policy(
+                    &rotxn,
+                    transaction,
+                    self.state
+                        .accepts_withdrawals(&rotxn)
+                        .map_err(Error::from)?,
+                )
+                .map_err(Error::from)??;
         }
         let () = authorization::verify_transaction(transaction)
             .map_err(InvalidTransaction::from)?;
@@ -758,9 +820,13 @@ impl Chain {
             .state
             .validate_transaction(&rwtxn, transaction)
             .map_err(Error::from)??;
+        let accepts_withdrawals = self
+            .state
+            .accepts_withdrawals(&rwtxn)
+            .map_err(Error::from)?;
         let inserted = self
             .mempool
-            .insert(&mut rwtxn, transaction)
+            .insert(&mut rwtxn, transaction, accepts_withdrawals)
             .map_err(Error::from)??;
         rwtxn.commit()?;
         Ok(inserted)
@@ -786,32 +852,7 @@ impl Chain {
         let bits = self
             .archive
             .next_bits(&rotxn, parent.as_ref().map(|(hash, _)| *hash))?;
-        // Miners prefer transactions that pay more for their size
-        let mut transactions = Vec::new();
-        for transaction in self.mempool.take_all(&rotxn)? {
-            if let Ok(fee) =
-                self.state.validate_transaction(&rotxn, &transaction)?
-            {
-                let size = transaction.canonical_size().unwrap_or(usize::MAX);
-                transactions.push((transaction, fee, size));
-            }
-        }
         drop(rotxn);
-        transactions.sort_by_key(|(_, fee, size)| {
-            let rate = u128::from(fee.to_grains()) * 1_000_000 / *size as u128;
-            std::cmp::Reverse(rate)
-        });
-        let mut remaining_size = MAX_BODY_SIZE - Self::RESERVED_BODY_SIZE;
-        let mut fees = Amount::ZERO;
-        let transactions = transactions
-            .into_iter()
-            .filter_map(|(transaction, fee, size)| {
-                let total_fees = fees.checked_add(fee)?;
-                remaining_size = remaining_size.checked_sub(size)?;
-                fees = total_fees;
-                Some(transaction)
-            })
-            .collect();
         let main_ref = {
             let height = main_tip.height.saturating_sub(confirmations);
             match &parent {
@@ -827,9 +868,38 @@ impl Chain {
                 }
             }
         };
+        let height = parent.as_ref().map_or(0, |(_, parent)| parent.height + 1);
+        let prev_side_hash = parent.as_ref().map(|(hash, _)| *hash);
+        let main_blocks = self
+            .get_main_blocks(
+                parent.as_ref().map(|(_, parent)| parent.main_ref),
+                main_ref,
+            )?
+            .map_err(|err| Error::InvalidCandidate(Box::new(err)))?;
+        let rotxn = self.env.read_txn()?;
+        if self.state.try_get_tip(&rotxn)?.map(|(_, tip)| tip) != prev_side_hash
+        {
+            return Err(state::Error::NotTip(
+                prev_side_hash.unwrap_or_default().0,
+            )
+            .into());
+        }
+        let open_bundle =
+            self.state.get_open_bundle(&rotxn, height, &main_blocks)?;
+        let mut transactions = Vec::new();
+        for transaction in self.mempool.take_all(&rotxn)? {
+            if let Ok(fee) =
+                self.state.validate_transaction(&rotxn, &transaction)?
+            {
+                transactions.push((transaction, fee));
+            }
+        }
+        drop(rotxn);
+        let (transactions, fees) =
+            select_transactions(transactions, open_bundle.as_deref());
         Ok(Candidate {
-            height: parent.as_ref().map_or(0, |(_, parent)| parent.height + 1),
-            prev_side_hash: parent.map(|(hash, _)| hash),
+            height,
+            prev_side_hash,
             main_ref,
             time: self.get_main_block(main_ref.hash)?.timestamp,
             bits,

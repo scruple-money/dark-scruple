@@ -47,6 +47,20 @@ pub enum Command {
         #[arg(long)]
         refund_key: Option<String>,
     },
+    /// Replace an unconfirmed transaction of the wallet by one that does the
+    /// same, but pays a higher fee
+    BumpFee {
+        txid: Txid,
+        #[arg(long)]
+        fee_grains: u64,
+    },
+    /// Replace an unconfirmed transaction of the wallet by one that returns
+    /// the funds to the wallet
+    CancelTransaction {
+        txid: Txid,
+        #[arg(long)]
+        fee_grains: u64,
+    },
     /// Get the scruple address to pay in order to propose the next bundle of
     /// withdrawals
     CreateProposalOutput {
@@ -193,6 +207,14 @@ where
                 .create_deposit_output(address, refund_key)
                 .await?;
             serde_json::to_string_pretty(&res)?
+        }
+        Command::BumpFee { txid, fee_grains } => {
+            let res = rpc_client.bump_fee(txid, fee_grains).await?;
+            res.to_string()
+        }
+        Command::CancelTransaction { txid, fee_grains } => {
+            let res = rpc_client.cancel_transaction(txid, fee_grains).await?;
+            res.to_string()
         }
         Command::CreateProposalOutput { refund_key } => {
             let res = rpc_client.create_proposal_output(refund_key).await?;

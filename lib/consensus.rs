@@ -32,6 +32,12 @@ pub const TARGET_WINDOW: usize = LWMA_WINDOW + 1;
 /// Maximum size of a block body, in its canonical encoding
 pub const MAX_BODY_SIZE: usize = 8 * 1024 * 1024;
 
+/// Number of blocks that can add a withdrawal to a bundle, starting with the
+/// block that adds the first one. Each block can add at most one. The bundle
+/// is complete after these blocks, or earlier if it is full, and there cannot
+/// be more withdrawals until scruple pays it.
+pub const WITHDRAWAL_WINDOW: u32 = 15;
+
 /// Accumulated work, in big-endian byte order, so that the byte order is also
 /// the numeric order.
 #[derive(

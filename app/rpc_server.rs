@@ -378,6 +378,24 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         self.app.wallet.get_balance().map_err(custom_err)
     }
 
+    async fn bump_fee(&self, txid: Txid, fee_grains: u64) -> RpcResult<Txid> {
+        self.blocking(move |app| {
+            app.bump_fee(txid, Amount::from_grains(fee_grains))
+        })
+        .await
+    }
+
+    async fn cancel_transaction(
+        &self,
+        txid: Txid,
+        fee_grains: u64,
+    ) -> RpcResult<Txid> {
+        self.blocking(move |app| {
+            app.cancel_transaction(txid, Amount::from_grains(fee_grains))
+        })
+        .await
+    }
+
     async fn create_deposit_output(
         &self,
         address: DepositAddress,

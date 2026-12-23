@@ -402,6 +402,26 @@ pub mod wallet {
             refund_key: Option<String>,
         ) -> RpcResult<ScrupleOutput>;
 
+        /// Replace an unconfirmed transaction of the wallet by one that does
+        /// the same, but pays a higher fee
+        #[method(name = "bump_fee")]
+        async fn bump_fee(
+            &self,
+            txid: Txid,
+            fee_grains: u64,
+        ) -> RpcResult<Txid>;
+
+        /// Replace an unconfirmed transaction of the wallet by one that returns
+        /// the funds to the wallet. Any fee that is enough to be relayed can
+        /// cancel a withdrawal while another bundle is waiting to be paid.
+        /// Otherwise, the fee must be higher than that of the transaction.
+        #[method(name = "cancel_transaction")]
+        async fn cancel_transaction(
+            &self,
+            txid: Txid,
+            fee_grains: u64,
+        ) -> RpcResult<Txid>;
+
         /// Get the scruple address to pay in order to propose the next bundle
         /// of withdrawals. Scruple returns the proposal bond when it pays the
         /// bundle, if a refund key is specified.

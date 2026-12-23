@@ -3,7 +3,7 @@ use thiserror::Error;
 use crate::{
     chain,
     db::{self, IncompatibleVersion},
-    types::{AmountOverflowError, BlockHash, orchard},
+    types::{AmountOverflowError, BlockHash, Txid, orchard},
 };
 
 #[derive(Debug, Error)]
@@ -29,6 +29,8 @@ pub enum Error {
         super::ANCHOR_DEPTH
     )]
     NotEnoughFunds,
+    #[error("tx {0} is not in the mempool, or does not spend our notes")]
+    NotReplaceable(Txid),
     #[error("Orchard bundle builder error")]
     OrchardBuilder(#[from] orchard::BuildError),
     #[error("Orchard output error")]

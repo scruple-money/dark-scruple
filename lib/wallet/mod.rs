@@ -785,10 +785,14 @@ impl Wallet {
         note.height.saturating_add(ANCHOR_DEPTH) <= tip_height
     }
 
+    /// If `replaces` is specified, then the selection includes at least one of
+    /// the notes that this mempool transaction spends, so that only one of the
+    /// two transactions can be mined.
     fn select_notes<R>(
         &self,
         rng: &mut R,
         value: Amount,
+        replaces: Option<Txid>,
     ) -> Result<SelectedNotes, Error>
     where
         R: orchard::CryptoRng,
@@ -798,19 +802,27 @@ impl Wallet {
             return Err(Error::NotEnoughFunds);
         };
         let mut candidates = Vec::new();
+        let mut replaced = Vec::new();
         {
             let mut notes = self.notes.iter(&rwtxn)?;
             while let Some((nullifier, note)) = notes.next()? {
-                if Self::is_spendable(&note, tip_height)
-                    && !self
-                        .unconfirmed_spends
-                        .contains_key(&rwtxn, &nullifier)?
-                {
-                    candidates.push(note);
+                if !Self::is_spendable(&note, tip_height) {
+                    continue;
+                }
+                match self.unconfirmed_spends.try_get(&rwtxn, &nullifier)? {
+                    None => candidates.push(note),
+                    Some(txid) if replaces == Some(txid) => replaced.push(note),
+                    Some(_) => (),
                 }
             }
         }
+        if let Some(txid) = replaces
+            && replaced.is_empty()
+        {
+            return Err(Error::NotReplaceable(txid));
+        }
         rand::seq::SliceRandom::shuffle(candidates.as_mut_slice(), rng);
+        let candidates = replaced.into_iter().chain(candidates);
         let mut total = Amount::ZERO;
         let mut selected = Vec::new();
         for note in candidates {
@@ -863,6 +875,77 @@ impl Wallet {
     where
         R: orchard::CryptoRng,
     {
+        self.build_transaction(&mut rng, payment, withdrawal, fee, None)
+    }
+
+    /// Create a transaction that does the same as one of ours in the mempool,
+    /// but pays another fee, and conflicts with it
+    pub fn bump_fee<R>(
+        &self,
+        mut rng: R,
+        original: &Transaction,
+        fee: Amount,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        let bundle = &original.orchard_bundle;
+        let payment = {
+            let rotxn = self.env.read_txn()?;
+            let fvk = self.get_full_viewing_key(&rotxn, MAIN_ACCOUNT)?;
+            let change: HashSet<usize> = bundle
+                .decrypt_outputs_with_keys(&[
+                    fvk.to_ivk(orchard::Scope::Internal)
+                ])
+                .into_iter()
+                .map(|(idx, ..)| idx)
+                .collect();
+            bundle
+                .recover_outputs_with_ovks(&[
+                    fvk.to_ovk(orchard::Scope::Internal)
+                ])
+                .into_iter()
+                .find(|(idx, ..)| !change.contains(idx))
+                .map(|(_, _, note, address, memo)| Payment {
+                    address,
+                    value: note.value(),
+                    memo,
+                })
+        };
+        self.build_transaction(
+            &mut rng,
+            payment,
+            original.withdrawal,
+            fee,
+            Some(original.txid()),
+        )
+    }
+
+    /// Create a transaction that returns the notes of one of ours in the
+    /// mempool to the wallet, and conflicts with it
+    pub fn cancel_transaction<R>(
+        &self,
+        mut rng: R,
+        original: Txid,
+        fee: Amount,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        self.build_transaction(&mut rng, None, None, fee, Some(original))
+    }
+
+    fn build_transaction<R>(
+        &self,
+        mut rng: R,
+        payment: Option<Payment>,
+        withdrawal: Option<Withdrawal>,
+        fee: Amount,
+        replaces: Option<Txid>,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
         let spent = [
             payment
                 .as_ref()
@@ -877,7 +960,7 @@ impl Wallet {
             total,
             anchor,
             notes,
-        } = self.select_notes(&mut rng, spent)?;
+        } = self.select_notes(&mut rng, spent, replaces)?;
         let change = total.checked_sub(spent).ok_or(Error::NotEnoughFunds)?;
         let change_address = self.get_internal_address()?;
         let mut builder = orchard::Builder::new(

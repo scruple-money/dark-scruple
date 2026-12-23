@@ -44,7 +44,7 @@ CLI = os.environ.get(
 SCRUPLE_POOL = os.environ.get("SCRUPLE_POOL")
 SLOT = 1
 COIN = 100_000_000
-FEE = 1_000
+FEE = 20_000
 START = time.monotonic()
 
 processes = []
@@ -344,18 +344,37 @@ def test_chain(dir):
     # Withdrawal
     withdrawn = COIN // 4
     wait_for("payment is spendable", lambda: bob.available() == paid)
-    bob.cli(
+    alice.cli("set-mining", "false")
+    txid = bob.cli(
         "create-withdrawal", payout_address, "--amount-grains", withdrawn,
-        "--fee-grains", FEE,
+        "--fee-grains", FEE // 2,
     )  # fmt: skip
+    wait_for(
+        "alice knows the withdrawal",
+        lambda: alice.json("get-transaction", txid),
+    )
+    bumped = bob.cli("bump-fee", txid, "--fee-grains", FEE)
+    wait_for(
+        "alice replaces the withdrawal",
+        lambda: alice.json("get-transaction", bumped)
+        and not alice.json("get-transaction", txid),
+    )
+    alice.cli("set-mining", "true")
     wait_for(
         "withdrawal is pending on both nodes",
         lambda: len(alice.json("pending-withdrawals")) == 1
         and len(bob.json("pending-withdrawals")) == 1,
     )
-    assert bob.balance() == paid - withdrawn - FEE
+    wait_for(
+        "withdrawal is deducted once, with the higher fee",
+        lambda: bob.balance() == paid - withdrawn - FEE,
+    )
     assert int(bob.cli("sidechain-wealth")) == value - withdrawn
-    bundle = bob.json("next-withdrawal-bundle")
+    # Other withdrawals can join the bundle during the next blocks
+    bundle = wait_for(
+        "bundle is complete",
+        lambda: bob.json("next-withdrawal-bundle"),
+    )
     assert bundle["total_grains"] == withdrawn, bundle
     proposal = bob.json("create-proposal-output")
     wait_for(
@@ -457,6 +476,18 @@ def test_pool(dir):
     scruple, wallet, address, alice, bob = start(dir)
     deposit(alice, scruple, wallet, 2 * COIN)
     wait_for("deposit is spendable", lambda: alice.available() == 2 * COIN)
+    # Withdraw before using the pool, since scruple's blocks become too slow for
+    # the votes later on. Other withdrawals can join during the next blocks.
+    withdrawn = COIN // 8
+    _, payout_address = scruple.new_wallet("pool-payout")
+    alice.cli(
+        "create-withdrawal", payout_address, "--amount-grains", withdrawn,
+        "--fee-grains", FEE,
+    )  # fmt: skip
+    wait_for(
+        "withdrawal is pending",
+        lambda: len(alice.json("pending-withdrawals")) == 1,
+    )
     alice.cli("set-mining", "false")
     # Allow the miner to finish what it is doing
     time.sleep(4)
@@ -478,21 +509,19 @@ def test_pool(dir):
     )
     assert pool.token() not in (dir / "bob.log").read_text(), "token is logged"
 
-    # Bob gets the fee of a transaction, and the pool votes for its withdrawal
+    # Bob gets the fee of a transaction, and the pool votes for the withdrawal
     bob_balance = bob.balance()
-    withdrawn = COIN // 8
-    _, payout_address = scruple.new_wallet("pool-payout")
-    wait_for("alice can spend", lambda: alice.available() > withdrawn + FEE)
+    wait_for("alice can spend", lambda: alice.available() > COIN)
     alice.cli(
-        "create-withdrawal", payout_address, "--amount-grains", withdrawn,
-        "--fee-grains", FEE,
+        "create-transfer", alice.cli("get-new-address"), "--value-grains",
+        COIN, "--fee-grains", FEE,
     )  # fmt: skip
     wait_for(
         "bob gets the fee of a block from the pool",
         lambda: bob.balance() == bob_balance + FEE,
     )
     proposal = wait_for(
-        "alice knows about the block",
+        "bundle is complete",
         lambda: alice.json("create-proposal-output"),
     )
     wait_for(
@@ -504,7 +533,7 @@ def test_pool(dir):
         "withdrawal is paid after the votes of the pool",
         lambda: not alice.json("pending-withdrawals")
         and not bob.json("pending-withdrawals"),
-        timeout=90,
+        timeout=300,
     )
     balance = scruple.cli("balance", "--wallet", dir / "pool-payout.json")
     assert "0.125" in balance, balance
