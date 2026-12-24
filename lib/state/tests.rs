@@ -52,6 +52,8 @@ fn build_forged_transaction() -> Transaction {
                 .unwrap(),
             payout: Amount::from_grains(FORGED_GRAINS),
         }),
+        program: Vec::new(),
+        payload: Vec::new(),
     }
     .create_proof(&mut rng)
     .unwrap();

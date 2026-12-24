@@ -9,12 +9,22 @@ use crate::{
     db::{IncompatibleVersion, MIN_DB_VERSION},
     types::{
         Amount, Body, Transaction, Txid, VERSION, Version, orchard::Nullifier,
+        program,
     },
     util::Watchable,
 };
 
 pub mod error;
 pub use error::{Error, Rejected};
+
+/// Largest program that is relayed, the size of
+/// [`htlc`](crate::types::program::htlc):
+/// `SHA256 PUSH 32 <hash> EQUAL PUSH 4 <height> MIN_HEIGHT OR`
+pub const MAX_STANDARD_PROGRAM_SIZE: usize = 44;
+/// Most payload items that are relayed: a preimage
+pub const MAX_STANDARD_PAYLOAD_ITEMS: usize = 1;
+/// Largest payload item that is relayed: a 32-byte preimage
+pub const MAX_STANDARD_PAYLOAD_ITEM_SIZE: usize = 32;
 
 /// Transactions that pay less (in grains per 1000 bytes) are not relayed
 pub const MIN_RELAY_FEE_PER_KB: u64 = 100;
@@ -87,6 +97,26 @@ impl MemPool {
         let minimum = min_relay_fee(size);
         if fee < minimum {
             return Ok(Err(Rejected::MinRelayFee { fee, minimum }));
+        }
+        // Consensus accepts these, so that a soft fork can give them a
+        // meaning. Until then, nobody should rely on them.
+        if program::uses_unassigned_opcode(&transaction.program) != Some(false)
+        {
+            return Ok(Err(Rejected::ReservedOpcode));
+        }
+        // Consensus allows more. These limits can be lifted later.
+        if transaction.program.len() > MAX_STANDARD_PROGRAM_SIZE {
+            return Ok(Err(Rejected::ProgramSize {
+                size: transaction.program.len(),
+            }));
+        }
+        if transaction.payload.len() > MAX_STANDARD_PAYLOAD_ITEMS
+            || transaction
+                .payload
+                .iter()
+                .any(|item| item.len() > MAX_STANDARD_PAYLOAD_ITEM_SIZE)
+        {
+            return Ok(Err(Rejected::PayloadSize));
         }
         let mut conflicts = BTreeSet::new();
         for nullifier in transaction.orchard_bundle.nullifiers() {

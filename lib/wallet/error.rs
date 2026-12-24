@@ -43,6 +43,10 @@ pub enum Error {
     OrchardShardTreeTruncate { checkpoint: Option<BlockHash> },
     #[error("Orchard ShardTreeStore error")]
     OrchardShardTreeStore(#[from] orchard::ShardTreeStoreError),
+    #[error("invalid full viewing key")]
+    InvalidFullViewingKey,
+    #[error("cannot prepare a transaction for external signing")]
+    ExternalSigning(#[from] orchard::ExternalSigningError),
     #[error("Orchard spend error")]
     OrchardSpend(#[from] orchard::SpendError),
     #[error("failed to parse mnemonic seed phrase")]

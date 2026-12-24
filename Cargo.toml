@@ -11,12 +11,13 @@ authors = [
 edition = "2024"
 license = "MIT"
 publish = false
-version = "0.23.0"
+version = "0.24.0"
 
 [workspace.dependencies]
 anyhow = "1.0.72"
 bech32 = "0.11"
 bincode = "1.3.3"
+blake2b_simd = "1.0.3"
 blake3 = "1.4.1"
 borsh = "1.3.1"
 bytemuck = "1.22.0"
@@ -28,6 +29,7 @@ errors = "0.1.0"
 eframe = { version = "0.35.0", default-features = false }
 error-fatality = "0.1.2"
 fallible-iterator = "0.3.0"
+frost-rerandomized = { version = "3.0.0", default-features = false }
 futures = { version = "0.3.30", default-features = false }
 halo2_proofs = { version = "0.4.2", default-features = false }
 hashlink = "0.12.1"
@@ -40,9 +42,12 @@ mimalloc = "0.1.48"
 nonempty = "0.11"
 orchard = "0.17.0"
 parking_lot = "0.12.3"
+pasta_curves = "0.6.4"
 poll-promise = "0.3.0"
 quinn = "0.11.6"
 rand = { version = "0.10", default-features = false }
+# frost-core's, which is older than that of the curves
+rand_core_06 = { package = "rand_core", version = "0.6", default-features = false }
 rayon = "1.7.0"
 rcgen = "0.13.2"
 reddsa = { version = "0.6.1", default-features = false }
@@ -52,6 +57,7 @@ serde = "1.0.179"
 serde_json = "1.0.113"
 serde_path_to_error = "0.1.20"
 serde_with = "3.4.0"
+sha2 = "0.10.9"
 shardtree = "0.8.2"
 shlex = "1.3.0"
 sneed = "0.0.22"

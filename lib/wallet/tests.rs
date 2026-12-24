@@ -267,11 +267,11 @@ fn withdrawals_compete_in_the_mempool() {
 
     // Blocks can include withdrawals, so only a higher fee replaces one
     let cheap = alice
-        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(796))
+        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(797))
         .unwrap();
     let size = cheap.canonical_size().unwrap();
-    assert_eq!(size, 7967);
-    assert_eq!(min_relay_fee(size), grains(797));
+    assert_eq!(size, 7975);
+    assert_eq!(min_relay_fee(size), grains(798));
     assert!(matches!(submit(&cheap), Err(Rejected::MinRelayFee { .. })));
     let first = alice
         .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(10_000))

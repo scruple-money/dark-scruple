@@ -25,9 +25,12 @@ pub use main_block::{
 };
 pub mod net;
 pub mod orchard;
+pub mod program;
 pub mod schema;
 pub mod transaction;
-pub use transaction::{MIN_WITHDRAWAL_PAYOUT, Transaction, Withdrawal};
+pub use transaction::{
+    MIN_WITHDRAWAL_PAYOUT, Transaction, UnsignedTransaction, Withdrawal,
+};
 mod util;
 pub mod wallet;
 

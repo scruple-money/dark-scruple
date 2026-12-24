@@ -6,6 +6,7 @@ use crate::{
         Amount, AmountOverflowError, AuthorizationError, BlockHash,
         ComputeFeeError, Hash, MIN_WITHDRAWAL_PAYOUT, Txid,
         orchard::{self, Nullifier},
+        program::Error as ProgramError,
     },
 };
 
@@ -35,6 +36,8 @@ pub enum InvalidTransaction {
     Bundle(#[from] InvalidBundle),
     #[error(transparent)]
     Fee(#[from] ComputeFeeError),
+    #[error("program is not satisfied")]
+    Program(#[from] ProgramError),
     #[error("transaction is too large ({size} bytes)")]
     TooLarge { size: usize },
     #[error("scruple does not support the receiver's address version")]

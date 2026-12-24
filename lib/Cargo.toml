@@ -45,6 +45,12 @@ zip32 = { workspace = true }
 [dev-dependencies]
 anyhow = { workspace = true }
 bytemuck = { workspace = true }
+blake2b_simd = { workspace = true }
+frost-rerandomized = { workspace = true }
+pasta_curves = { workspace = true }
+rand_core_06 = { workspace = true, features = ["getrandom"] }
+reddsa = { workspace = true }
+sha2 = { workspace = true }
 temp-dir = { workspace = true }
 
 [features]

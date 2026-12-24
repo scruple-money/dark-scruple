@@ -17,7 +17,7 @@ use crate::{
         Amount, AmountOverflowError, BlockHash, Body, Deposit, Header,
         MIN_WITHDRAWAL_PAYOUT, MainBlock, MainBlockHash, Payout,
         PendingWithdrawal, Transaction, Txid, VERSION, Version,
-        orchard as types_orchard,
+        orchard as types_orchard, program,
     },
     util::Watchable,
 };
@@ -367,9 +367,25 @@ impl State {
         rotxn: &RoTxn,
         transaction: &Transaction,
     ) -> Result<Result<Amount, InvalidTransaction>, Error> {
+        let height =
+            self.try_get_tip(rotxn)?.map_or(0, |(height, _)| height + 1);
+        self.validate_transaction_at(rotxn, transaction, height)
+    }
+
+    /// Check that a transaction can be included in a block at `height` on
+    /// top of the tip, assuming that its proof and signatures are valid.
+    /// Returns the fee.
+    fn validate_transaction_at(
+        &self,
+        rotxn: &RoTxn,
+        transaction: &Transaction,
+        height: u32,
+    ) -> Result<Result<Amount, InvalidTransaction>, Error> {
         let Transaction {
             orchard_bundle,
             withdrawal,
+            program,
+            payload,
         } = transaction;
         let size = transaction.canonical_size().unwrap_or(usize::MAX);
         if size > MAX_BODY_SIZE {
@@ -389,6 +405,11 @@ impl State {
                     payout: withdrawal.payout,
                 }));
             }
+        }
+        if let Err(err) =
+            program::verify(program, payload, program::Context { height })
+        {
+            return Ok(Err(err.into()));
         }
         if let Err(err) = self.validate_bundle(rotxn, orchard_bundle)? {
             return Ok(Err(err.into()));
@@ -486,7 +507,7 @@ impl State {
         for transaction in transactions {
             let txid = transaction.txid();
             let fee = self
-                .validate_transaction(rwtxn, transaction)?
+                .validate_transaction_at(rwtxn, transaction, height)?
                 .map_err(|source| InvalidBlock::Transaction { txid, source })?;
             fees = fees
                 .checked_add(fee)

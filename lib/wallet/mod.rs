@@ -25,7 +25,8 @@ use crate::{
     state::BlockEffects,
     types::{
         Amount, AmountOverflowError, BlockHash, Body, DepositAddress,
-        Transaction, Txid, VERSION, Version, Withdrawal, authorization,
+        Transaction, Txid, UnsignedTransaction, VERSION, Version, Withdrawal,
+        authorization,
         orchard::{self, ShardTree, ShardTreeDb, ShardTreeDbTxn},
         wallet::Balance,
     },
@@ -35,6 +36,8 @@ use crate::{
 pub mod error;
 pub use error::Error;
 
+#[cfg(test)]
+mod htlc_tests;
 #[cfg(test)]
 mod tests;
 
@@ -123,6 +126,9 @@ pub struct Wallet {
     // for [T; 64], use heed's `Bytes`
     // TODO: Don't store the seed in plaintext.
     seed: DatabaseUnique<U8, Bytes>,
+    /// Instead of a seed: the full viewing key of a watch-only wallet, whose
+    /// spends are signed elsewhere, such as by FROST signers
+    full_viewing_key: DatabaseUnique<UnitKey, Bytes>,
     /// Diversified addresses of the main account that were given out
     addresses: DatabaseUnique<U32<BigEndian>, SerdeBincode<orchard::Address>>,
     /// Blocks that the wallet is synced to
@@ -161,7 +167,7 @@ pub struct Wallet {
 type SharedDbTxn<'a> = Rc<RwLock<Option<ShardTreeDbTxn<'a, WalletEnv>>>>;
 
 impl Wallet {
-    pub const NUM_DBS: u32 = ShardTreeDb::<WalletEnv>::NUM_DBS + 11;
+    pub const NUM_DBS: u32 = ShardTreeDb::<WalletEnv>::NUM_DBS + 12;
 
     pub fn new(path: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(path)?;
@@ -214,6 +220,8 @@ impl Wallet {
             None => version.put(&mut rwtxn, &(), &*VERSION)?,
         };
         let seed = DatabaseUnique::create(&env, &mut rwtxn, "seed")?;
+        let full_viewing_key =
+            DatabaseUnique::create(&env, &mut rwtxn, "full_viewing_key")?;
         let addresses = DatabaseUnique::create(&env, &mut rwtxn, "addresses")?;
         let blocks = DatabaseUnique::create(&env, &mut rwtxn, "blocks")?;
         let deposit_accounts =
@@ -244,6 +252,7 @@ impl Wallet {
         Ok(Self {
             env,
             seed,
+            full_viewing_key,
             addresses,
             blocks,
             deposit_accounts,
@@ -263,9 +272,43 @@ impl Wallet {
         Ok(self.seed.contains_key(&rotxn, &0)?)
     }
 
+    /// Whether the wallet has a seed, or the full viewing key of a watch-only
+    /// wallet
+    pub fn has_keys(&self) -> Result<bool, Error> {
+        let rotxn = self.env.read_txn()?;
+        Ok(self.seed.contains_key(&rotxn, &0)?
+            || self.full_viewing_key.contains_key(&rotxn, &())?)
+    }
+
+    /// Make this a watch-only wallet, which finds the notes of `fvk`.
+    /// It cannot sign, but creates [`UnsignedTransaction`]s.
+    pub fn set_full_viewing_key(
+        &self,
+        fvk: &orchard::FullViewingKey,
+    ) -> Result<(), Error> {
+        let mut rwtxn = self.env.write_txn()?;
+        if self.seed.contains_key(&rwtxn, &0)? {
+            return Err(Error::SeedAlreadyExists);
+        }
+        let bytes = fvk.to_bytes();
+        if let Some(current) = self.full_viewing_key.try_get(&rwtxn, &())? {
+            return if current == bytes {
+                Ok(())
+            } else {
+                Err(Error::SeedAlreadyExists)
+            };
+        }
+        self.full_viewing_key.put(&mut rwtxn, &(), &bytes)?;
+        rwtxn.commit()?;
+        Ok(())
+    }
+
     /// Set the seed, if it does not already exist
     pub fn set_seed(&self, seed: &[u8; 64]) -> Result<(), Error> {
         let mut rwtxn = self.env.write_txn()?;
+        if self.full_viewing_key.contains_key(&rwtxn, &())? {
+            return Err(Error::SeedAlreadyExists);
+        }
         if let Some(current_seed) = self.seed.try_get(&rwtxn, &0)? {
             return if current_seed == seed {
                 Ok(())
@@ -310,6 +353,14 @@ impl Wallet {
         rotxn: &RoTxn,
         account: u32,
     ) -> Result<orchard::FullViewingKey, Error> {
+        if account == MAIN_ACCOUNT
+            && let Some(bytes) = self.full_viewing_key.try_get(rotxn, &())?
+        {
+            let bytes = <&[u8; 96]>::try_from(bytes)
+                .map_err(|_| Error::InvalidFullViewingKey)?;
+            return orchard::FullViewingKey::from_bytes(bytes)
+                .ok_or(Error::InvalidFullViewingKey);
+        }
         self.get_spending_key(rotxn, account)
             .map(|spending_key| orchard::FullViewingKey::from(&spending_key))
     }
@@ -655,9 +706,9 @@ impl Wallet {
     }
 
     /// Update the wallet to the node's tip and mempool.
-    /// Does nothing if the wallet has no seed yet.
+    /// Does nothing if the wallet has no keys yet.
     pub fn sync(&self, chain: &Chain) -> Result<(), Error> {
-        if !self.has_seed()? {
+        if !self.has_keys()? {
             return Ok(());
         }
         let mut rwtxn = self.env.write_txn()?;
@@ -866,7 +917,40 @@ impl Wallet {
     where
         R: orchard::CryptoRng,
     {
-        self.build_transaction(&mut rng, payment, withdrawal, fee, None)
+        self.build_transaction(
+            &mut rng,
+            payment,
+            withdrawal,
+            fee,
+            Vec::new(),
+            None,
+        )
+    }
+
+    /// Create a transaction that makes a shielded payment, and that is valid
+    /// only when its payload satisfies `program`. The remaining value returns
+    /// to the wallet. The payload is not signed, so it can be set after this.
+    ///
+    /// See [`program`](crate::types::program) for helpers.
+    /// Takes a while, since this creates a proof.
+    pub fn create_transaction_with_program<R>(
+        &self,
+        mut rng: R,
+        payment: Payment,
+        fee: Amount,
+        program: Vec<u8>,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        self.build_transaction(
+            &mut rng,
+            Some(payment),
+            None,
+            fee,
+            program,
+            None,
+        )
     }
 
     /// Create a transaction that does the same as one of ours in the mempool,
@@ -887,13 +971,16 @@ impl Wallet {
                 .try_get(&rotxn, &txid)?
                 .ok_or(Error::NotOurs(txid))?
         };
-        self.build_transaction(
+        let mut transaction = self.build_transaction(
             &mut rng,
             payment,
             original.withdrawal,
             fee,
+            original.program.clone(),
             Some(txid),
-        )
+        )?;
+        transaction.payload = original.payload.clone();
+        Ok(transaction)
     }
 
     /// Create a transaction that returns the notes of one of ours in the
@@ -907,24 +994,31 @@ impl Wallet {
     where
         R: orchard::CryptoRng,
     {
-        self.build_transaction(&mut rng, None, None, fee, Some(original))
+        self.build_transaction(
+            &mut rng,
+            None,
+            None,
+            fee,
+            Vec::new(),
+            Some(original),
+        )
     }
 
-    fn build_transaction<R>(
+    /// Spends notes of the wallet and adds the outputs. Returns the accounts
+    /// whose notes are spent.
+    fn prepare_builder<R>(
         &self,
-        mut rng: R,
-        payment: Option<Payment>,
+        rng: &mut R,
+        payment: Option<&Payment>,
         withdrawal: Option<Withdrawal>,
         fee: Amount,
         replaces: Option<Txid>,
-    ) -> Result<Transaction, Error>
+    ) -> Result<(orchard::Builder, Vec<u32>), Error>
     where
         R: orchard::CryptoRng,
     {
         let spent = [
-            payment
-                .as_ref()
-                .map_or(Amount::ZERO, |payment| payment.value),
+            payment.map_or(Amount::ZERO, |payment| payment.value),
             withdrawal.map_or(Amount::ZERO, |withdrawal| withdrawal.payout),
             fee,
         ]
@@ -935,7 +1029,7 @@ impl Wallet {
             total,
             anchor,
             notes,
-        } = self.select_notes(&mut rng, spent, replaces)?;
+        } = self.select_notes(rng, spent, replaces)?;
         let change = total.checked_sub(spent).ok_or(Error::NotEnoughFunds)?;
         let change_address = self.get_internal_address()?;
         let mut builder = orchard::Builder::new(
@@ -943,26 +1037,21 @@ impl Wallet {
             false,
             anchor,
         )?;
-        let mut signing_keys = Vec::new();
+        let mut accounts = Vec::new();
         {
             let rotxn = self.env.read_txn()?;
-            let mut accounts = HashSet::new();
             for (note, path) in notes {
-                let spending_key =
-                    self.get_spending_key(&rotxn, note.account)?;
                 builder.add_spend(
-                    orchard::FullViewingKey::from(&spending_key),
+                    self.get_full_viewing_key(&rotxn, note.account)?,
                     note.note,
                     path,
                 )?;
-                if accounts.insert(note.account) {
-                    signing_keys.push(orchard::SpendAuthorizingKey::from(
-                        &spending_key,
-                    ));
+                if !accounts.contains(&note.account) {
+                    accounts.push(note.account);
                 }
             }
         }
-        if let Some(Payment { address, value }) = &payment {
+        if let Some(Payment { address, value }) = payment {
             builder.add_output(
                 *address,
                 orchard::NoteValue::from_raw(value.to_grains()),
@@ -972,11 +1061,45 @@ impl Wallet {
             change_address,
             orchard::NoteValue::from_raw(change.to_grains()),
         )?;
+        Ok((builder, accounts))
+    }
+
+    fn build_transaction<R>(
+        &self,
+        mut rng: R,
+        payment: Option<Payment>,
+        withdrawal: Option<Withdrawal>,
+        fee: Amount,
+        program: Vec<u8>,
+        replaces: Option<Txid>,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        let (builder, accounts) = self.prepare_builder(
+            &mut rng,
+            payment.as_ref(),
+            withdrawal,
+            fee,
+            replaces,
+        )?;
+        let signing_keys = {
+            let rotxn = self.env.read_txn()?;
+            accounts
+                .into_iter()
+                .map(|account| {
+                    self.get_spending_key(&rotxn, account)
+                        .map(|key| orchard::SpendAuthorizingKey::from(&key))
+                })
+                .collect::<Result<Vec<_>, Error>>()?
+        };
         let (orchard_bundle, _metadata) =
             builder.build(&mut rng)?.expect("the bundle has outputs");
         let transaction = Transaction {
             orchard_bundle,
             withdrawal,
+            program,
+            payload: Vec::new(),
         }
         .create_proof(&mut rng)?;
         let transaction =
@@ -986,6 +1109,114 @@ impl Wallet {
             .put(&mut rwtxn, &transaction.txid(), &payment)?;
         rwtxn.commit()?;
         Ok(transaction)
+    }
+
+    /// Create a transaction that spends `notes` of this wallet, which may not
+    /// be mined yet, and whose spends are signed elsewhere, such as by the
+    /// FROST signers of a watch-only wallet. The signatures must sign its
+    /// txid. It makes a shielded payment, and is valid only when its payload
+    /// satisfies `program`. The remaining value returns to the wallet.
+    ///
+    /// Once the notes are mined, [`Self::finish_unsigned_transaction`] creates
+    /// the signed transaction.
+    pub fn create_unsigned_transaction<R>(
+        &self,
+        mut rng: R,
+        notes: Vec<orchard::Note>,
+        payment: Payment,
+        fee: Amount,
+        program: Vec<u8>,
+    ) -> Result<UnsignedTransaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        let total = notes
+            .iter()
+            .map(orchard::Note::value)
+            .try_fold(Amount::ZERO, Amount::checked_add)
+            .ok_or(AmountOverflowError)?;
+        let change = payment
+            .value
+            .checked_add(fee)
+            .and_then(|spent| total.checked_sub(spent))
+            .ok_or(Error::NotEnoughFunds)?;
+        let mut builder = orchard::Builder::new_anchor_deferred(
+            orchard::BundleFlags::ENABLED,
+            false,
+        )?;
+        {
+            let rotxn = self.env.read_txn()?;
+            let fvk = self.get_full_viewing_key(&rotxn, MAIN_ACCOUNT)?;
+            for note in notes {
+                builder.add_spend_unwitnessed(fvk.clone(), note)?;
+            }
+        }
+        builder.add_output(
+            payment.address,
+            orchard::NoteValue::from_raw(payment.value.to_grains()),
+        )?;
+        builder.add_output(
+            self.get_internal_address()?,
+            orchard::NoteValue::from_raw(change.to_grains()),
+        )?;
+        let (orchard_bundle, _metadata) = builder.build_external(&mut rng)?;
+        let transaction =
+            UnsignedTransaction::new(orchard_bundle, None, program, rng)?;
+        let mut rwtxn = self.env.write_txn()?;
+        self.payments
+            .put(&mut rwtxn, &transaction.txid(), &Some(payment))?;
+        rwtxn.commit()?;
+        Ok(transaction)
+    }
+
+    /// Create the signed transaction, once the notes that it spends are
+    /// spendable: sets their Merkle paths, and creates the proof, which takes
+    /// a while. The txid stays the same.
+    pub fn finish_unsigned_transaction<R>(
+        &self,
+        rng: R,
+        mut transaction: UnsignedTransaction,
+    ) -> Result<Transaction, Error>
+    where
+        R: orchard::CryptoRng,
+    {
+        let spends = transaction.unwitnessed_spends();
+        if !spends.is_empty() {
+            let rwtxn = self.env.write_txn()?;
+            let tip_height = self
+                .blocks
+                .last(&rwtxn)?
+                .map(|(height, _)| height)
+                .ok_or(Error::NotEnoughFunds)?;
+            let mut positions = Vec::new();
+            for (action, nullifier) in spends {
+                let note = self
+                    .notes
+                    .try_get(&rwtxn, &nullifier)?
+                    .filter(|note| Self::is_spendable(note, tip_height))
+                    .ok_or(Error::NotEnoughFunds)?;
+                positions.push((action, note.position));
+            }
+            // Every block has a checkpoint
+            let depth = ANCHOR_DEPTH as usize;
+            let (shard_tree, _db_txn, _rwtxn) =
+                self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
+            let anchor = shard_tree
+                .root_at_checkpoint_depth(Some(depth))?
+                .ok_or(Error::NotEnoughFunds)?
+                .into();
+            let witnesses = positions
+                .into_iter()
+                .map(|(action, position)| {
+                    let path = shard_tree
+                        .witness_at_checkpoint_depth(position.0, depth)?
+                        .ok_or(Error::NotEnoughFunds)?;
+                    Ok((action, path.into()))
+                })
+                .collect::<Result<_, Error>>()?;
+            transaction.set_witnesses(anchor, witnesses)?;
+        }
+        Ok(transaction.finish(rng)?)
     }
 
     pub fn get_balance(&self) -> Result<Balance, Error> {
@@ -1043,6 +1274,7 @@ impl Watchable<()> for Wallet {
     fn watch(&self) -> Self::WatchStream {
         let watchables = [
             self.seed.watch().clone(),
+            self.full_viewing_key.watch().clone(),
             self.addresses.watch().clone(),
             self.blocks.watch().clone(),
             self.next_deposit_account.watch().clone(),

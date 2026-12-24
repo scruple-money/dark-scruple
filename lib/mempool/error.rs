@@ -1,5 +1,9 @@
 use thiserror::Error;
 
+use super::{
+    MAX_STANDARD_PAYLOAD_ITEM_SIZE, MAX_STANDARD_PAYLOAD_ITEMS,
+    MAX_STANDARD_PROGRAM_SIZE,
+};
 use crate::{
     db::{self, IncompatibleVersion},
     types::{Amount, Txid},
@@ -22,6 +26,21 @@ pub enum Rejected {
          include withdrawals again"
     )]
     WithdrawalsClosed { conflicts_with: Txid },
+    #[error(
+        "program uses an opcode that is reserved for future soft forks, or \
+         cannot be decoded"
+    )]
+    ReservedOpcode,
+    #[error(
+        "program is {size} bytes, the relay maximum is \
+         {MAX_STANDARD_PROGRAM_SIZE}"
+    )]
+    ProgramSize { size: usize },
+    #[error(
+        "payload exceeds the relay maximum of {MAX_STANDARD_PAYLOAD_ITEMS} \
+         items of {MAX_STANDARD_PAYLOAD_ITEM_SIZE} bytes"
+    )]
+    PayloadSize,
 }
 
 #[derive(Debug, Error)]

@@ -781,6 +781,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "const-crc32-nostd"
+version = "1.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "808ac43170e95b11dd23d78aa9eaac5bea45776a602955552c4e833f3f0f823d"
+
+[[package]]
 name = "const-hex"
 version = "1.19.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -985,10 +991,11 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dark_scruple"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "blake2b_simd",
  "blake3",
  "borsh",
  "bytemuck",
@@ -996,6 +1003,7 @@ dependencies = [
  "dark_scruple_types",
  "error-fatality",
  "fallible-iterator",
+ "frost-rerandomized",
  "futures",
  "hashlink",
  "heed",
@@ -1004,14 +1012,18 @@ dependencies = [
  "nonempty",
  "orchard",
  "parking_lot",
+ "pasta_curves",
  "quinn",
  "rand 0.10.1",
+ "rand_core 0.6.4",
  "rcgen",
+ "reddsa",
  "rustls",
  "scruple",
  "semver",
  "serde",
  "serde_json",
+ "sha2",
  "sneed",
  "temp-dir",
  "thiserror 2.0.19",
@@ -1028,7 +1040,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "borsh",
@@ -1066,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_cli"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1087,7 +1099,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_rpc_api"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "const-hex",
@@ -1102,7 +1114,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_types"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "anyhow",
  "bech32",
@@ -1129,6 +1141,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_with",
+ "sha2",
  "shardtree",
  "sneed",
  "strum",
@@ -1188,6 +1201,17 @@ checksum = "ececcb659e7ba858fb4f10388c250a7252eb0a27373f1a72b8748afdd248e587"
 dependencies = [
  "powerfmt",
  "serde_core",
+]
+
+[[package]]
+name = "derive-getters"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74ef43543e701c01ad77d3a5922755c6a1d71b22d942cb8042be4994b380caff"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.117",
 ]
 
 [[package]]
@@ -1751,6 +1775,38 @@ dependencies = [
  "num-bigint 0.5.1",
  "num-integer",
  "num-traits",
+]
+
+[[package]]
+name = "frost-core"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81ef2787af391c7e8bedc037a3b9ea03dde803fbd93e778e6bb369547800e5cd"
+dependencies = [
+ "byteorder",
+ "const-crc32-nostd",
+ "derive-getters",
+ "document-features",
+ "hex",
+ "itertools",
+ "rand_core 0.6.4",
+ "thiserror 2.0.19",
+ "visibility",
+ "zeroize",
+ "zeroize_derive",
+]
+
+[[package]]
+name = "frost-rerandomized"
+version = "3.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8f4c5cedd2426728adef2c0b1720f57676354c473836d1ccc50d0f0d1c91942b"
+dependencies = [
+ "derive-getters",
+ "document-features",
+ "frost-core",
+ "hex",
+ "rand_core 0.6.4",
 ]
 
 [[package]]

@@ -1544,8 +1544,12 @@ where
     Auth: BundleAuthorization + 'a,
     O: Ownership<'a>,
 {
-    /// Borsh serialize without including authorizations. The order is that of
-    /// ZIP-244, without the parts of ciphertexts that are not transmitted.
+    /// Borsh serialize without including authorizations, nor the anchor. The
+    /// order is that of ZIP-244, without the parts of ciphertexts that are not
+    /// transmitted. As in Zcash's v6 transactions (ZIP 374), the anchor is not
+    /// signed, so that spends can be signed before their notes are mined: the
+    /// proof binds the spent notes to the anchor, and the nullifiers bind the
+    /// signatures to the notes.
     fn borsh_serialize_without_auth<W>(
         &self,
         writer: &mut W,
@@ -1557,7 +1561,7 @@ where
             actions,
             flags,
             balance,
-            anchor,
+            anchor: _,
             authorization: _,
         } = self;
         // Compact actions
@@ -1581,8 +1585,6 @@ where
         BorshSerialize::serialize(&flags, writer)?;
         // Value balance
         BorshSerialize::serialize(balance, writer)?;
-        // Anchor
-        BorshSerialize::serialize(&anchor, writer)?;
         Ok(())
     }
 }
@@ -1597,6 +1599,8 @@ where
         writer: &mut W,
     ) -> std::io::Result<()> {
         let () = self.borsh_serialize_without_auth(writer)?;
+        // Anchor
+        BorshSerialize::serialize(&self.anchor, writer)?;
         // Proof
         BorshSerialize::serialize(self.authorization.borrow().proof(), writer)?;
         // Spend Auths
@@ -1730,7 +1734,8 @@ where
         self.actions().iter().map(Action::nullifier)
     }
 
-    /// Borsh serialize without including authorizations as defined in ZIP-244.
+    /// Borsh serialize without including authorizations as defined in ZIP-244,
+    /// nor the anchor, as in ZIP 374.
     pub fn borsh_serialize_without_auth<W>(
         &self,
         writer: &mut W,
@@ -1950,6 +1955,32 @@ impl Builder {
         .map(Self)
     }
 
+    /// Builder whose anchor, and the Merkle paths of its spends, are set only
+    /// after its spends are signed ([ZIP 374]). Spends are added with
+    /// [`Self::add_spend_unwitnessed`], and the bundle is built with
+    /// [`Self::build_external`]. This lets a note be spent by transactions
+    /// that are signed before the note is mined.
+    ///
+    /// [ZIP 374]: https://zips.z.cash/zip-0374
+    pub fn new_anchor_deferred(
+        flags: BundleFlags,
+        bundle_required: bool,
+    ) -> Result<Self, BuildError> {
+        let bundle_type = BundleType::Transactional {
+            bundle_required,
+            pad_to_minimum: None,
+        };
+        // Our txid does not hash the anchor, like the txid of a v6
+        // transaction
+        orchard::builder::Builder::new_with_anchor_deferred(
+            bundle_type,
+            BUNDLE_VERSION,
+            flags.0,
+            orchard::bundle::TxVersion::V6,
+        )
+        .map(Self)
+    }
+
     /// Builder for a coinbase bundle, which cannot spend anything
     pub fn new_coinbase() -> Result<Self, BuildError> {
         orchard::builder::Builder::new(
@@ -1968,6 +1999,16 @@ impl Builder {
         merkle_path: MerklePath,
     ) -> Result<(), SpendError> {
         self.0.add_spend(fvk, note.0, merkle_path)
+    }
+
+    /// Spend a note without its Merkle path, in a builder from
+    /// [`Self::new_anchor_deferred`]. The note need not be mined yet.
+    pub fn add_spend_unwitnessed(
+        &mut self,
+        fvk: FullViewingKey,
+        note: Note,
+    ) -> Result<(), SpendError> {
+        self.0.add_spend_unwitnessed(fvk, note.0)
     }
 
     pub fn add_output(
@@ -2004,6 +2045,229 @@ impl Builder {
             .build(rng)?
             .map(|(bundle, meta)| (Bundle(bundle), meta));
         Ok(res)
+    }
+
+    /// Build a bundle whose spends are signed elsewhere, such as by FROST
+    /// signers, who need each spend's randomizer
+    pub fn build_external<R>(
+        self,
+        rng: R,
+    ) -> Result<(ExternallySigned, BundleMetadata), BuildError>
+    where
+        R: CryptoRng,
+    {
+        let (bundle, meta) = self.0.build_for_pczt(rng)?;
+        Ok((ExternallySigned(bundle), meta))
+    }
+}
+
+/// Authorization of a bundle that is not signed yet: only its effects, which
+/// are what its signatures sign
+#[derive(Clone, Copy, Debug)]
+pub struct Effects;
+
+impl orchard::bundle::Authorization for Effects {
+    type Anchor = orchard::Anchor;
+    type SpendAuth = ();
+}
+
+#[derive(Debug, Error)]
+pub enum ExternalSigningError {
+    #[error("the bundle has no actions")]
+    NoActions,
+    #[error("the bundle's anchor and the Merkle paths of its spends are unset")]
+    AnchorDeferred,
+    #[error("the bundle's anchor is set already")]
+    AnchorSet,
+    #[error("cannot extract the bundle: {0:?}")]
+    Extract(orchard::pczt::TxExtractorError),
+    #[error("cannot finalize the bundle's outputs: {0:?}")]
+    FinalizeIo(orchard::pczt::IoFinalizerError),
+    #[error("cannot create the proof: {0:?}")]
+    Prove(orchard::pczt::ProverError),
+    #[error("no spend at action {0} needs a signature")]
+    NoSuchSpend(usize),
+    #[error("no spend at action {0} needs a Merkle path")]
+    NoSuchWitness(usize),
+    #[error("invalid signature for action {0}")]
+    Signature(usize),
+    #[error("spends are not signed")]
+    Unsigned,
+}
+
+/// A spend that waits for its signature
+#[derive(Clone, Copy, Debug)]
+pub struct SigningRequest {
+    /// Position of the action in the bundle
+    pub action: usize,
+    /// The spend authorization randomizer `α`, a little-endian Pallas scalar.
+    /// The signature must verify under `rk = ak + [α]G`.
+    pub alpha: [u8; 32],
+    /// The randomized key `rk` that the signature must verify under
+    pub rk: [u8; 32],
+}
+
+/// A bundle whose spends are signed elsewhere. Its dummy spends are signed
+/// by [`Self::prepare`]. Its proof is created by [`Self::finish`], after the
+/// signatures, so that a bundle from [`Builder::new_anchor_deferred`] can be
+/// signed before its anchor is set.
+#[derive(Debug)]
+pub struct ExternallySigned(orchard::pczt::Bundle);
+
+impl ExternallySigned {
+    /// What the signatures sign. The anchor of a bundle whose anchor is
+    /// deferred is that of the empty tree here, which does not matter, since
+    /// the txid does not hash it.
+    pub fn effects(&self) -> Result<Bundle<Effects>, ExternalSigningError> {
+        let bundle = self
+            .0
+            .extract_effects::<i64>()
+            .map_err(ExternalSigningError::Extract)?
+            .ok_or(ExternalSigningError::NoActions)?;
+        bundle
+            .try_map_authorization_with_anchor(
+                &mut (),
+                |_, anchor| {
+                    Ok::<_, ExternalSigningError>(
+                        anchor.unwrap_or(Anchor::empty_tree().0),
+                    )
+                },
+                |_, _, ()| Ok(()),
+                |_, _| Ok(Effects),
+            )
+            .map(Bundle)
+    }
+
+    /// Sign the dummy spends. `sighash` is what the signatures sign: the
+    /// transaction's txid.
+    pub fn prepare<R>(
+        &mut self,
+        sighash: [u8; 32],
+        rng: R,
+    ) -> Result<(), ExternalSigningError>
+    where
+        R: CryptoRng,
+    {
+        self.0
+            .finalize_io(sighash, rng)
+            .map_err(ExternalSigningError::FinalizeIo)
+    }
+
+    /// Spends that still need a signature
+    pub fn signing_requests(&self) -> Vec<SigningRequest> {
+        use halo2_proofs::pasta::group::ff::PrimeField as _;
+        self.0
+            .actions()
+            .iter()
+            .enumerate()
+            .filter_map(|(action, pczt_action)| {
+                let spend = pczt_action.spend();
+                if spend.spend_auth_sig().is_some() {
+                    return None;
+                }
+                let alpha = (*spend.alpha())?;
+                Some(SigningRequest {
+                    action,
+                    alpha: alpha.to_repr(),
+                    rk: spend.rk().into(),
+                })
+            })
+            .collect()
+    }
+
+    /// Add the signature of a spend, if it is valid for `sighash`
+    pub fn apply_signature(
+        &mut self,
+        action: usize,
+        sighash: [u8; 32],
+        signature: [u8; 64],
+    ) -> Result<(), ExternalSigningError> {
+        let pczt_action = self
+            .0
+            .actions_mut()
+            .get_mut(action)
+            .ok_or(ExternalSigningError::NoSuchSpend(action))?;
+        pczt_action
+            .apply_signature(
+                sighash,
+                redpallas::Signature::<SpendAuth>::from(signature),
+            )
+            .map_err(|_| ExternalSigningError::Signature(action))
+    }
+
+    /// Spends whose Merkle paths are unset: the positions of their actions,
+    /// and the nullifiers of the notes that they spend
+    pub fn unwitnessed_spends(&self) -> Vec<(usize, Nullifier)> {
+        self.0
+            .actions()
+            .iter()
+            .enumerate()
+            .filter(|(_, action)| action.spend().witness().is_none())
+            .map(|(idx, action)| (idx, (*action.spend().nullifier()).into()))
+            .collect()
+    }
+
+    /// Set the deferred anchor, and the Merkle paths of the spends under it.
+    /// This does not change what the signatures sign.
+    pub fn set_witnesses(
+        &mut self,
+        anchor: Anchor,
+        witnesses: Vec<(usize, MerklePath)>,
+    ) -> Result<(), ExternalSigningError> {
+        let unwitnessed = self.unwitnessed_spends();
+        if let Some((action, _)) = witnesses.iter().find(|(action, _)| {
+            !unwitnessed.iter().any(|(idx, _)| idx == action)
+        }) {
+            return Err(ExternalSigningError::NoSuchWitness(*action));
+        }
+        self.0
+            .update_with(|mut updater| {
+                updater.set_anchor(anchor.0)?;
+                for (action, witness) in witnesses {
+                    updater.update_action_with(action, |mut action| {
+                        action.set_spend_witness(witness);
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })
+            .map_err(|_| ExternalSigningError::AnchorSet)
+    }
+
+    /// Create the proof, and the authorized bundle, once every spend is
+    /// signed. Takes a while.
+    pub fn finish<R>(
+        mut self,
+        sighash: [u8; 32],
+        mut rng: R,
+    ) -> Result<Bundle<Authorized>, ExternalSigningError>
+    where
+        R: CryptoRng,
+    {
+        if !self.signing_requests().is_empty() {
+            return Err(ExternalSigningError::Unsigned);
+        }
+        if self.0.anchor().is_none() {
+            return Err(ExternalSigningError::AnchorDeferred);
+        }
+        if self.0.zkproof().is_none() {
+            self.0
+                .create_proof(&PROVING_KEY, &mut rng)
+                .map_err(ExternalSigningError::Prove)?;
+        }
+        let bundle = self
+            .0
+            .extract::<i64>()
+            .map_err(|err| match err {
+                orchard::pczt::TxExtractorError::MissingSpendAuthSig => {
+                    ExternalSigningError::Unsigned
+                }
+                err => ExternalSigningError::Extract(err),
+            })?
+            .ok_or(ExternalSigningError::NoActions)?
+            .apply_binding_signature(sighash, rng)
+            .ok_or(ExternalSigningError::Unsigned)?;
+        Ok(Bundle(bundle).wrap())
     }
 }
 
@@ -2276,6 +2540,8 @@ mod spend_auth_tests {
         let tx = Transaction {
             orchard_bundle: proven,
             withdrawal: Some(withdrawal()),
+            program: Vec::new(),
+            payload: Vec::new(),
         };
         authorization::sign_transaction(rng, &[ask], tx).unwrap()
     }
@@ -2319,6 +2585,8 @@ mod spend_auth_tests {
         let tx = Transaction {
             orchard_bundle: bundle.create_proof(&mut rng).unwrap(),
             withdrawal: None,
+            program: Vec::new(),
+            payload: Vec::new(),
         };
         let tx = authorization::sign_transaction(rng, &[ask], tx).unwrap();
         let bundle = &tx.orchard_bundle;
@@ -2327,8 +2595,8 @@ mod spend_auth_tests {
         bundle
             .borsh_serialize_without_auth(&mut without_auth)
             .unwrap();
-        // Flags, balance and anchor
-        assert_eq!(without_auth.len(), 2 * 212 + 1 + 8 + 32);
+        // Flags and balance, but not the anchor
+        assert_eq!(without_auth.len(), 2 * 212 + 1 + 8);
 
         let decoded: Transaction =
             serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
@@ -2368,12 +2636,36 @@ mod spend_auth_tests {
             let tx = Transaction {
                 orchard_bundle: tx.orchard_bundle.clone(),
                 withdrawal: tampered,
+                program: Vec::new(),
+                payload: Vec::new(),
             };
             assert!(matches!(
                 authorization::verify_transaction(&tx),
                 Err(AuthorizationError::OrchardSignature(_))
             ));
         }
+    }
+
+    /// The signatures cover the program, but not the payload, which can
+    /// reveal what was unknown when signing.
+    #[test]
+    fn program_is_signed_payload_is_not() {
+        let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
+        let tx = signed_tx(&mut rng);
+        let with_program = Transaction {
+            program: vec![crate::program::OP_SHA256],
+            ..tx.clone()
+        };
+        assert!(matches!(
+            authorization::verify_transaction(&with_program),
+            Err(AuthorizationError::OrchardSignature(_))
+        ));
+        let with_payload = Transaction {
+            payload: vec![vec![7; 32]],
+            ..tx.clone()
+        };
+        assert_eq!(with_payload.txid(), tx.txid());
+        authorization::verify_transaction(&with_payload).unwrap();
     }
 
     /// A spend with a forged/invalid spend-auth signature is rejected, even
@@ -2437,6 +2729,8 @@ mod spend_auth_tests {
         let tampered_tx = Transaction {
             orchard_bundle: tampered,
             withdrawal: tx.withdrawal,
+            program: tx.program.clone(),
+            payload: tx.payload.clone(),
         };
         // Same txid, valid binding signature, valid proof.
         assert_eq!(tampered_tx.txid().0, sighash);

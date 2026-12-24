@@ -185,6 +185,17 @@ impl TestChain {
         wallet
     }
 
+    /// Create a watch-only wallet of `fvk`
+    pub fn new_watch_only_wallet(
+        &self,
+        name: &str,
+        fvk: &orchard::FullViewingKey,
+    ) -> Wallet {
+        let wallet = Wallet::new(&self.dir.child(name)).unwrap();
+        wallet.set_full_viewing_key(fvk).unwrap();
+        wallet
+    }
+
     pub fn tip(&self) -> Option<(u32, BlockHash)> {
         let rotxn = self.chain.env().read_txn().unwrap();
         self.chain.state().try_get_tip(&rotxn).unwrap()

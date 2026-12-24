@@ -52,6 +52,10 @@ pub fn verify_block(block: &Block) -> Result<(), Error> {
         aux_proof: _,
         body,
     } = block;
+    // Building the key uses rayon. If a worker built it, it could steal
+    // another verification while it waits, which would wait for the key on
+    // the same thread, and deadlock.
+    std::sync::LazyLock::force(&orchard::VERIFYING_KEY);
     let (coinbase, transactions) = rayon::join(
         || {
             verify_coinbase(
@@ -81,6 +85,8 @@ where
     let Transaction {
         orchard_bundle,
         withdrawal,
+        program,
+        payload,
     } = transaction;
     Ok(Transaction {
         orchard_bundle: orchard_bundle.apply_signatures(
@@ -89,5 +95,7 @@ where
             signing_keys,
         )?,
         withdrawal,
+        program,
+        payload,
     })
 }
