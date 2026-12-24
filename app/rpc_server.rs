@@ -9,7 +9,7 @@ use dark_scruple::{
         net::{Peer, PeerAddress},
         wallet::{Balance, ScrupleOutput},
     },
-    wallet::{self, MEMO_SIZE, Payment},
+    wallet::{self, Payment},
 };
 use dark_scruple_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
 use jsonrpsee::{
@@ -37,24 +37,6 @@ where
 {
     let error = anyhow::Error::from(error);
     custom_err_msg(format!("{error:#}"))
-}
-
-/// Encode a text memo
-pub fn encode_memo(memo: &str) -> anyhow::Result<[u8; MEMO_SIZE]> {
-    let mut res = [0; MEMO_SIZE];
-    let Some(prefix) = res.get_mut(..memo.len()) else {
-        anyhow::bail!("memo is longer than {MEMO_SIZE} bytes");
-    };
-    prefix.copy_from_slice(memo.as_bytes());
-    Ok(res)
-}
-
-/// Decode a memo, if it is text
-pub fn decode_memo(memo: &[u8]) -> Option<String> {
-    if memo.is_empty() {
-        return None;
-    }
-    std::str::from_utf8(memo).ok().map(str::to_owned)
 }
 
 #[derive(Clone)]
@@ -337,7 +319,6 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
 fn wallet_note(
     address: ShieldedAddress,
     value: Amount,
-    memo: &[u8],
     height: Option<u32>,
     origin: wallet::NoteOrigin,
 ) -> rpc_api::wallet::WalletNote {
@@ -354,7 +335,6 @@ fn wallet_note(
     rpc_api::wallet::WalletNote {
         address,
         height,
-        memo: decode_memo(memo),
         origin,
         txid,
         value_grains: value.to_grains(),
@@ -420,13 +400,10 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
         dest: ShieldedAddress,
         value_grains: u64,
         fee_grains: u64,
-        memo: Option<String>,
     ) -> RpcResult<Txid> {
         let payment = Payment {
             address: dest,
             value: Amount::from_grains(value_grains),
-            memo: encode_memo(memo.as_deref().unwrap_or_default())
-                .map_err(custom_err)?,
         };
         self.blocking(move |app| {
             app.send(Some(payment), None, Amount::from_grains(fee_grains))
@@ -487,7 +464,6 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
                 wallet_note(
                     note.note.recipient(),
                     note.note.value(),
-                    &note.memo,
                     Some(note.height),
                     note.origin,
                 )
@@ -509,7 +485,6 @@ impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
                 wallet_note(
                     note.note.recipient(),
                     note.note.value(),
-                    &note.memo,
                     None,
                     wallet::NoteOrigin::Transaction(note.txid),
                 )

@@ -74,10 +74,10 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.22.0 changed all hashes, and with them the whole blockchain.
+/// 0.23.0 changed blocks and transactions, and how blocks are validated.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 22,
+    minor: 23,
     patch: 0,
 };
 

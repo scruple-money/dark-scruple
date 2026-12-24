@@ -19,16 +19,19 @@ use thiserror::Error;
 
 use crate::{
     archive::{self, Archive},
-    consensus::{self, MAX_BODY_SIZE, Work},
+    consensus::{
+        self, MAX_BODY_SIZE, MAX_FUTURE_BLOCK_TIME, TARGET_BLOCK_TIME_SECS,
+        Work,
+    },
     db,
     mainchain::{self, MainChain},
     mempool::{self, MemPool},
     state::{self, InvalidBlock, InvalidTransaction, State},
     types::{
         Amount, Block, BlockHash, Body, Hash, Header, MainBlock, MainBlockHash,
-        MainRef, PendingWithdrawal, Transaction, authorization,
+        MainRef, Network, PendingWithdrawal, Transaction, authorization,
     },
-    util::ErrorChain,
+    util::{ErrorChain, unix_time},
 };
 
 #[cfg(test)]
@@ -69,6 +72,9 @@ pub enum Error {
     RandomXSeed { height: u64 },
     #[error("state error")]
     State(#[from] state::Error),
+    /// The block may become acceptable later
+    #[error("block {block_hash} is from the future (time: {time})")]
+    TimeInFuture { block_hash: BlockHash, time: u64 },
 }
 
 db::impl_from_db_errors!(Error);
@@ -87,7 +93,8 @@ impl Error {
             | Self::MemPool(_)
             | Self::MissingParent(_)
             | Self::RandomXSeed { .. }
-            | Self::State(_) => false,
+            | Self::State(_)
+            | Self::TimeInFuture { .. } => false,
         }
     }
 
@@ -104,7 +111,8 @@ impl Error {
             | Self::MainChain(_)
             | Self::MissingParent(_)
             | Self::ProofOfWork { .. }
-            | Self::RandomXSeed { .. } => false,
+            | Self::RandomXSeed { .. }
+            | Self::TimeInFuture { .. } => false,
         }
     }
 }
@@ -164,8 +172,9 @@ pub struct Chain {
     lock: Arc<Mutex<()>>,
 }
 
-/// Room for everything in a body that is not a transaction
-const RESERVED_BODY_SIZE: usize = 64 * 1024;
+/// Room for everything in a body that is not a transaction, which is mostly the
+/// coinbase
+const RESERVED_BODY_SIZE: usize = 16 * 1024;
 
 /// Choose the valid transactions that pay the most, and return their total
 /// fees as well. `open_bundle` has the withdrawals of the bundle that the block
@@ -390,6 +399,22 @@ impl Chain {
                     bits: header.bits,
                     expected: expected_bits,
                 }));
+            }
+            if let Some(median) = self
+                .archive
+                .median_time_past(&rotxn, header.prev_side_hash)?
+                && header.time <= median
+            {
+                return Err(invalid(InvalidBlock::Time {
+                    time: header.time,
+                    median,
+                }));
+            }
+            if header.time > unix_time() + MAX_FUTURE_BLOCK_TIME {
+                return Err(Error::TimeInFuture {
+                    block_hash,
+                    time: header.time,
+                });
             }
         }
         // Whoever relayed the block may have replaced the body or the proof,
@@ -678,8 +703,6 @@ impl Chain {
                 let main_blocks = self.get_main_blocks(parent_ref, main_ref)?;
                 let main_blocks = if main_block.height != main_ref.height {
                     Err(InvalidBlock::MainRef)
-                } else if main_block.timestamp != header.time {
-                    Err(InvalidBlock::Time)
                 } else {
                     main_blocks
                 };
@@ -852,6 +875,9 @@ impl Chain {
         let bits = self
             .archive
             .next_bits(&rotxn, parent.as_ref().map(|(hash, _)| *hash))?;
+        let median_time = self
+            .archive
+            .median_time_past(&rotxn, parent.as_ref().map(|(hash, _)| *hash))?;
         drop(rotxn);
         let main_ref = {
             let height = main_tip.height.saturating_sub(confirmations);
@@ -895,13 +921,27 @@ impl Chain {
             }
         }
         drop(rotxn);
+        let mut time = unix_time();
+        if self.main_chain.network() == Network::Devnet {
+            // Devnet mines much faster than the target block time. Pretend
+            // that it does not, so that the difficulty stays low. Scruple's
+            // devnet starts in the past, which leaves enough time.
+            let pretended = match &parent {
+                Some((_, parent)) => parent.time + TARGET_BLOCK_TIME_SECS,
+                None => self.get_main_block(main_ref.hash)?.timestamp,
+            };
+            time = time.min(pretended);
+        }
+        if let Some(median_time) = median_time {
+            time = time.max(median_time + 1);
+        }
         let (transactions, fees) =
             select_transactions(transactions, open_bundle.as_deref());
         Ok(Candidate {
             height,
             prev_side_hash,
             main_ref,
-            time: self.get_main_block(main_ref.hash)?.timestamp,
+            time,
             bits,
             transactions,
             fees,

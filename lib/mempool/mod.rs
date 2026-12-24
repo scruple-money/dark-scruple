@@ -16,12 +16,13 @@ use crate::{
 pub mod error;
 pub use error::{Error, Rejected};
 
-/// Transactions that pay less (in grains per byte) are not relayed
-pub const MIN_RELAY_FEE_RATE: u64 = 1;
+/// Transactions that pay less (in grains per 1000 bytes) are not relayed
+pub const MIN_RELAY_FEE_PER_KB: u64 = 100;
 
-/// The smallest fee for a transaction of the specified size
+/// The smallest fee for a transaction of the specified size, rounded up
 pub fn min_relay_fee(size: usize) -> Amount {
-    Amount::from_grains((size as u64).saturating_mul(MIN_RELAY_FEE_RATE))
+    let fee = (size as u64).saturating_mul(MIN_RELAY_FEE_PER_KB);
+    Amount::from_grains(fee.div_ceil(1000))
 }
 
 fn fee_and_size(transaction: &Transaction) -> (Amount, usize) {

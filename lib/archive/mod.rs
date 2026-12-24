@@ -159,6 +159,25 @@ impl Archive {
         Ok(self.leaves.iter_keys(rotxn)?.collect()?)
     }
 
+    /// The time that a successor of the specified block must exceed.
+    /// `None` if there is no such block.
+    pub fn median_time_past(
+        &self,
+        rotxn: &RoTxn,
+        parent: Option<BlockHash>,
+    ) -> Result<Option<u64>, Error> {
+        let mut times = Vec::with_capacity(consensus::MEDIAN_TIME_WINDOW);
+        let mut cursor = parent;
+        while let Some(block_hash) = cursor
+            && times.len() < consensus::MEDIAN_TIME_WINDOW
+        {
+            let header = self.get_header(rotxn, block_hash)?;
+            times.push(header.time);
+            cursor = header.prev_side_hash;
+        }
+        Ok(consensus::median_time_past(times))
+    }
+
     /// The target that a successor of the specified block must have
     pub fn next_bits(
         &self,

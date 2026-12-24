@@ -18,7 +18,16 @@ use thiserror::Error;
 
 use crate::types::{AuxProof, Hash, HeaderHash, Network};
 
-pub const TARGET_BLOCK_TIME_SECS: u64 = 600;
+pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
+
+/// Maximum number of seconds that a block's time may be ahead of the clock.
+/// This is the same fraction of the difficulty window as in scruple, since
+/// times in the future make the difficulty lower.
+pub const MAX_FUTURE_BLOCK_TIME: u64 =
+    scruple::params::MAX_FUTURE_BLOCK_TIME * TARGET_BLOCK_TIME_SECS / 300;
+
+/// Number of ancestors whose median time a block must exceed
+pub const MEDIAN_TIME_WINDOW: usize = 11;
 
 /// Target of the first block
 const INITIAL_TARGET_BITS: u32 = 0x2003_ffff;
@@ -30,7 +39,7 @@ const MAX_TARGET_BITS: u32 = 0x207f_ffff;
 pub const TARGET_WINDOW: usize = LWMA_WINDOW + 1;
 
 /// Maximum size of a block body, in its canonical encoding
-pub const MAX_BODY_SIZE: usize = 8 * 1024 * 1024;
+pub const MAX_BODY_SIZE: usize = 1_000_000;
 
 /// Number of blocks that can add a withdrawal to a bundle, starting with the
 /// block that adds the first one. Each block can add at most one. The bundle
@@ -86,7 +95,15 @@ pub fn chain_id(network: Network, slot: u8) -> Hash {
     blake3::derive_key(DOMAIN, &data)
 }
 
-/// The target of the block that comes after `window`, which are the times and
+/// The median of the times of up to [`MEDIAN_TIME_WINDOW`] ancestors, as in
+/// scruple. `None` if there are no ancestors.
+pub fn median_time_past(mut times: Vec<u64>) -> Option<u64> {
+    times.sort_unstable();
+    times.get(times.len() / 2).copied()
+}
+
+/// The target of the block that comes after `window`, computed with scruple's
+/// difficulty adjustment algorithm. `window` are the times and
 /// targets of up to [`TARGET_WINDOW`] ancestors, oldest first.
 pub fn next_bits(window: &[(u64, u32)]) -> u32 {
     let params = NetworkParams {
@@ -167,6 +184,39 @@ mod tests {
         assert!(Work::default() < easy);
         assert!(easy < hard);
         assert!(hard < hard.add_block(MAX_TARGET_BITS).unwrap());
+    }
+
+    #[test]
+    fn median_time() {
+        assert_eq!(median_time_past(Vec::new()), None);
+        assert_eq!(median_time_past(vec![5]), Some(5));
+        assert_eq!(median_time_past(vec![9, 1]), Some(9));
+        assert_eq!(median_time_past(vec![9, 1, 5]), Some(5));
+    }
+
+    /// With a constant hash rate, blocks arrive at the target rate, although
+    /// the first target is much too easy
+    #[test]
+    fn block_time_converges() {
+        // Expected number of hashes for a target
+        let hashes = |bits: u32| {
+            let exponent = (bits >> 24) as i32;
+            let mantissa = f64::from(bits & 0x00ff_ffff);
+            2f64.powi(256 - 8 * (exponent - 3)) / mantissa
+        };
+        const HASHES_PER_SEC: f64 = 100_000.0;
+        let mut blocks: Vec<(u64, u32)> = Vec::new();
+        let mut now = 1_000_000.0;
+        for _ in 0..600 {
+            let start = blocks.len().saturating_sub(TARGET_WINDOW);
+            let bits = next_bits(&blocks[start..]);
+            now += hashes(bits) / HASHES_PER_SEC;
+            blocks.push((now as u64, bits));
+        }
+        let elapsed = blocks[599].0 - blocks[499].0;
+        let average = elapsed as f64 / 100.0;
+        let target = TARGET_BLOCK_TIME_SECS as f64;
+        assert!((average - target).abs() < target / 10.0, "{average}");
     }
 
     #[test]

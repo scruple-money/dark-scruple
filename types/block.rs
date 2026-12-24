@@ -46,7 +46,8 @@ pub struct Header {
     /// The scruple block that this block's deposits and settled withdrawals
     /// are read up to
     pub main_ref: MainRef,
-    /// Timestamp of the referenced scruple block
+    /// When the block was built, according to its miner. It must be later than
+    /// the median of its ancestors' times, and not too far in the future.
     pub time: u64,
     /// Proof-of-work target, in compact form
     pub bits: u32,

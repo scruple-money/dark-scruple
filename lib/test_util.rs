@@ -309,14 +309,9 @@ impl TestChain {
         let mut rng = rand::rng();
         let mut builder = orchard::Builder::new_coinbase().unwrap();
         builder
-            .add_output(
-                None,
-                address,
-                orchard::NoteValue::from_raw(value),
-                [0; 512],
-            )
+            .add_output(address, orchard::NoteValue::from_raw(value))
             .unwrap();
-        let (bundle, _) = builder.build(&mut rng, None).unwrap().unwrap();
+        let (bundle, _) = builder.build(&mut rng).unwrap().unwrap();
         let bundle = bundle.create_proof(&mut rng).unwrap();
         let tip = self.tip();
         let sighash = Coinbase::sighash(

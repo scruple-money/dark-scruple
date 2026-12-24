@@ -13,6 +13,8 @@ use nonempty::NonEmpty;
 use orchard::{
     builder::BundleType,
     bundle::BundleVersion,
+    keys::PreparedIncomingViewingKey,
+    note_encryption::{COMPACT_NOTE_SIZE, ENC_CIPHERTEXT_SIZE, IronwoodDomain},
     primitives::redpallas::{self, Binding, SigType},
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,7 +23,9 @@ use serde_with::{
 };
 use thiserror::Error;
 use utoipa::ToSchema;
-use zcash_note_encryption::note_bytes::NoteBytesData;
+use zcash_note_encryption::{
+    note_bytes::NoteBytesData, try_compact_note_decryption,
+};
 
 pub use orchard::{
     builder::{
@@ -30,8 +34,8 @@ pub use orchard::{
     },
     circuit::{ProvingKey, VerifyingKey},
     keys::{
-        FullViewingKey, IncomingViewingKey, OutgoingViewingKey, Scope,
-        SpendAuthorizingKey, SpendingKey,
+        FullViewingKey, IncomingViewingKey, Scope, SpendAuthorizingKey,
+        SpendingKey,
     },
     primitives::redpallas::SpendAuth,
     tree::{MerkleHashOrchard, MerklePath},
@@ -394,13 +398,19 @@ impl Serialize for ExtractedNoteCommitment {
     }
 }
 
-/// Borsh/Serde representation for [`TransmittedNoteCiphertext`]
+/// Borsh/Serde representation for [`TransmittedNoteCiphertext`].
+///
+/// Unlike in Zcash, only the compact part of the ciphertext is transmitted.
+/// There is no memo, and no authentication tag: whoever decrypts a note checks
+/// it against the note commitment, which the proof and the signatures cover.
+/// There is no ciphertext for the sender either; wallets remember what they
+/// paid.
 #[serde_as]
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(bound(deserialize = "
     ByteArrayRepr<{32}>: DeserializeAs<'de, O::Value<[u8; 32]>>,
-    ByteArrayRepr<{580}>: DeserializeAs<'de, O::Value<[u8; 580]>>,
-    ByteArrayRepr<{80}>: DeserializeAs<'de, O::Value<[u8; 80]>>,
+    ByteArrayRepr<{COMPACT_NOTE_SIZE}>:
+        DeserializeAs<'de, O::Value<[u8; COMPACT_NOTE_SIZE]>>,
 "))]
 struct TransmittedNoteCiphertextRepr<'a, O>
 where
@@ -408,20 +418,22 @@ where
 {
     #[serde_as(as = "ByteArrayRepr<{32}>")]
     epk_bytes: O::Value<[u8; 32]>,
-    #[serde_as(as = "ByteArrayRepr<{580}>")]
-    enc_ciphertext: O::Value<[u8; 580]>,
-    #[serde_as(as = "ByteArrayRepr<{80}>")]
-    out_ciphertext: O::Value<[u8; 80]>,
+    #[serde_as(as = "ByteArrayRepr<{COMPACT_NOTE_SIZE}>")]
+    enc_ciphertext: O::Value<[u8; COMPACT_NOTE_SIZE]>,
 }
 
 impl From<TransmittedNoteCiphertextRepr<'_, Owned>>
     for orchard::note::TransmittedNoteCiphertext
 {
     fn from(repr: TransmittedNoteCiphertextRepr<'_, Owned>) -> Self {
+        // Nothing reads the parts that are not transmitted
+        let mut enc_ciphertext = [0; ENC_CIPHERTEXT_SIZE];
+        enc_ciphertext[..COMPACT_NOTE_SIZE]
+            .copy_from_slice(&repr.enc_ciphertext);
         Self {
             epk_bytes: repr.epk_bytes,
-            enc_ciphertext: NoteBytesData(repr.enc_ciphertext),
-            out_ciphertext: repr.out_ciphertext,
+            enc_ciphertext: NoteBytesData(enc_ciphertext),
+            out_ciphertext: [0; 80],
         }
     }
 }
@@ -434,8 +446,11 @@ impl<'a> From<&'a orchard::note::TransmittedNoteCiphertext>
     ) -> Self {
         Self {
             epk_bytes: &encrypted_note.epk_bytes,
-            enc_ciphertext: &encrypted_note.enc_ciphertext.0,
-            out_ciphertext: &encrypted_note.out_ciphertext,
+            enc_ciphertext: encrypted_note
+                .enc_ciphertext
+                .0
+                .first_chunk()
+                .expect("the compact part is a prefix of the ciphertext"),
         }
     }
 }
@@ -451,11 +466,9 @@ where
         let Self {
             epk_bytes,
             enc_ciphertext,
-            out_ciphertext,
         } = self;
         BorshSerialize::serialize(epk_bytes.borrow(), writer)?;
-        BorshSerialize::serialize(enc_ciphertext.borrow(), writer)?;
-        BorshSerialize::serialize(out_ciphertext.borrow(), writer)
+        BorshSerialize::serialize(enc_ciphertext.borrow(), writer)
     }
 }
 
@@ -463,27 +476,6 @@ where
 #[repr(transparent)]
 #[serde(from = "TransmittedNoteCiphertextRepr<'_, Owned>")]
 pub struct TransmittedNoteCiphertext(orchard::note::TransmittedNoteCiphertext);
-
-impl TransmittedNoteCiphertext {
-    fn memo_ciphertext(&self) -> [u8; 512] {
-        self.0.enc_ciphertext.0[32..=543].try_into().unwrap()
-    }
-
-    /// Additional encrypted data after the memo field
-    fn additional_ciphertext(&self) -> [u8; 20] {
-        self.0.enc_ciphertext.0[544..=563].try_into().unwrap()
-    }
-
-    /// Authentication tag at the end of the encrypted ciphertext
-    fn auth_tag_ciphertext(&self) -> [u8; 16] {
-        self.0.enc_ciphertext.0[564..].try_into().unwrap()
-    }
-
-    /// Outgoing ciphertext
-    fn out_ciphertext(&self) -> &[u8; 80] {
-        &self.0.out_ciphertext
-    }
-}
 
 impl BorshSerialize for TransmittedNoteCiphertext {
     fn serialize<W: std::io::Write>(
@@ -636,12 +628,11 @@ struct CompactActionRepr {
     nullifier: Nullifier,
     cmx: ExtractedNoteCommitment,
     epk_bytes: [u8; 32],
-    enc_ciphertext: [u8; 52],
+    enc_ciphertext: [u8; COMPACT_NOTE_SIZE],
 }
 
 impl From<&orchard::note_encryption::CompactAction> for CompactActionRepr {
     fn from(action: &orchard::note_encryption::CompactAction) -> Self {
-        use orchard::note_encryption::IronwoodDomain;
         use zcash_note_encryption::ShieldedOutput;
         // Type is ambiguous without specifying a domain, but the ciphertext
         // does not depend on it
@@ -1553,7 +1544,8 @@ where
     Auth: BundleAuthorization + 'a,
     O: Ownership<'a>,
 {
-    /// Borsh serialize without including authorizations as defined in ZIP-244.
+    /// Borsh serialize without including authorizations. The order is that of
+    /// ZIP-244, without the parts of ciphertexts that are not transmitted.
     fn borsh_serialize_without_auth<W>(
         &self,
         writer: &mut W,
@@ -1572,32 +1564,18 @@ where
         for action in actions.borrow() {
             BorshSerialize::serialize(&CompactAction::from(action), writer)?;
         }
-        // Memo items
-        for action in actions.borrow() {
-            let memo_ciphertext: [u8; 512] =
-                action.encrypted_note().memo_ciphertext();
-            BorshSerialize::serialize(&memo_ciphertext, writer)?;
-            let additional_ciphertext: [u8; 20] =
-                action.encrypted_note().additional_ciphertext();
-            BorshSerialize::serialize(&additional_ciphertext, writer)?;
-        }
         // Non-compact action items
         for action in actions.borrow() {
             let ActionRepr {
                 nullifier: _,
                 rk,
                 cmx: _,
-                encrypted_note,
+                encrypted_note: _,
                 cv_net,
                 authorization: _,
             } = action.into();
             BorshSerialize::serialize(&cv_net, writer)?;
             BorshSerialize::serialize(&rk, writer)?;
-            let auth_tag_ciphertext: [u8; 16] =
-                encrypted_note.auth_tag_ciphertext();
-            BorshSerialize::serialize(&auth_tag_ciphertext, writer)?;
-            let out_ciphertext: &[u8; 80] = encrypted_note.out_ciphertext();
-            BorshSerialize::serialize(out_ciphertext, writer)?;
         }
         // Bundle flags
         BorshSerialize::serialize(&flags, writer)?;
@@ -1713,28 +1691,24 @@ where
         self.0.authorization()
     }
 
+    /// Find the outputs that belong to any of the keys.
+    /// Returns their notes, and the indexes of their actions.
     pub fn decrypt_outputs_with_keys(
         &self,
         keys: &[IncomingViewingKey],
-    ) -> Vec<(usize, IncomingViewingKey, Note, Address, [u8; 512])> {
+    ) -> Vec<(usize, Note)> {
+        let keys: Vec<_> =
+            keys.iter().map(PreparedIncomingViewingKey::new).collect();
         self.0
-            .decrypt_outputs_with_keys(keys)
-            .into_iter()
-            .map(|(idx, ivk, note, addr, memo)| {
-                (idx, ivk, Note::wrap(note), Address::wrap(addr), memo)
-            })
-            .collect()
-    }
-
-    pub fn recover_outputs_with_ovks(
-        &self,
-        keys: &[OutgoingViewingKey],
-    ) -> Vec<(usize, OutgoingViewingKey, Note, Address, [u8; 512])> {
-        self.0
-            .recover_outputs_with_ovks(keys)
-            .into_iter()
-            .map(|(idx, ovk, note, addr, memo)| {
-                (idx, ovk, Note::wrap(note), Address::wrap(addr), memo)
+            .actions()
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, action)| {
+                let domain = IronwoodDomain::for_action(action);
+                let (note, _address) = keys.iter().find_map(|key| {
+                    try_compact_note_decryption(&domain, key, action)
+                })?;
+                Some((idx, Note::wrap(note)))
             })
             .collect()
     }
@@ -1998,34 +1972,11 @@ impl Builder {
 
     pub fn add_output(
         &mut self,
-        ovk: Option<OutgoingViewingKey>,
         recipient: Address,
         value: NoteValue,
-        memo: [u8; 512],
     ) -> Result<(), OutputError> {
-        self.0.add_output(ovk, recipient.0, value, memo)
-    }
-
-    pub fn add_dummy_output<R>(
-        &mut self,
-        rng: &mut R,
-        ovk: Option<OutgoingViewingKey>,
-    ) -> Result<(), OutputError>
-    where
-        R: CryptoRng,
-    {
-        let dummy_spending_key = 'sk: loop {
-            let mut random_bytes = [0u8; 32];
-            rand_core::Rng::fill_bytes(rng, &mut random_bytes);
-            match SpendingKey::from_bytes(random_bytes).into_option() {
-                Some(sk) => break 'sk sk,
-                None => continue 'sk,
-            }
-        };
-        let dummy_fvk = FullViewingKey::from(&dummy_spending_key);
-        let dummy_address =
-            Address(dummy_fvk.address_at(0u32, Scope::External));
-        self.add_output(ovk, dummy_address, NoteValue::from_raw(0), [0u8; 512])
+        // Neither the memo nor the ciphertext for the sender are transmitted
+        self.0.add_output(None, recipient.0, value, [0; 512])
     }
 
     pub fn spends(&self) -> &Vec<impl orchard::builder::InputView<()>> {
@@ -2041,46 +1992,13 @@ impl Builder {
         self.0.value_balance()
     }
 
-    /// If an [`OutgoingVerifyingKey`] is provided and fewer than
-    /// `max(2, spends)` outputs exist, then dummy outputs will be added until
-    /// there are `max(2, spends)` outputs. The dummy output notes can be
-    /// decrypted using the provided [`OutgoingVerifyingKey`].
     pub fn build<R>(
-        mut self,
-        mut rng: R,
-        ovk: Option<OutgoingViewingKey>,
+        self,
+        rng: R,
     ) -> Result<Option<(UnauthorizedBundle, BundleMetadata)>, BuildError>
     where
         R: CryptoRng,
     {
-        if let Some(ovk) = ovk {
-            let min_outputs_needed = std::cmp::max(2, self.spends().len());
-            let dummy_outputs_needed =
-                min_outputs_needed.saturating_sub(self.outputs().len());
-            let mut add_dummy_output = |ovk: OutgoingViewingKey| {
-                self.add_dummy_output(&mut rng, Some(ovk)).map_err(
-                    |err: OutputError| match err {
-                        // Can only occur if outputs are disabled for the bundle
-                        OutputError::OutputsDisabled => {
-                            BuildError::OutputsDisabled
-                        }
-                        _ => unreachable!(),
-                    },
-                )
-            };
-            match dummy_outputs_needed {
-                0 => (),
-                1 => {
-                    let () = add_dummy_output(ovk)?;
-                }
-                _ => {
-                    for _ in 1..dummy_outputs_needed {
-                        let () = add_dummy_output(ovk.clone())?;
-                    }
-                    let () = add_dummy_output(ovk)?;
-                }
-            }
-        }
         let res = self
             .0
             .build(rng)?
@@ -2349,18 +2267,11 @@ mod spend_auth_tests {
         builder
             .add_spend(fvk.clone(), Note::wrap(note), path)
             .unwrap();
-        let ovk = fvk.to_ovk(Scope::Internal);
         let out_addr = Address::wrap(fvk.address_at(1u32, Scope::External));
         builder
-            .add_output(
-                Some(ovk.clone()),
-                out_addr,
-                NoteValue::from_raw(0),
-                [0u8; 512],
-            )
+            .add_output(out_addr, NoteValue::from_raw(0))
             .unwrap();
-        let (unauth, _meta) =
-            builder.build(&mut rng, Some(ovk)).unwrap().unwrap();
+        let (unauth, _meta) = builder.build(&mut rng).unwrap().unwrap();
         let proven = unauth.create_proof(&mut rng).unwrap();
         let tx = Transaction {
             orchard_bundle: proven,
@@ -2387,6 +2298,60 @@ mod spend_auth_tests {
             serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
         assert_eq!(decoded.txid(), txid);
         authorization::verify_transaction(&decoded).unwrap();
+    }
+
+    /// An action takes up 212 bytes besides its signature, and its note can
+    /// still be read after it was transmitted
+    #[test]
+    fn only_compact_ciphertexts_are_transmitted() {
+        let mut rng = rand::rngs::ChaCha20Rng::from_rng(&mut rand::rng());
+        let (fvk, ask, note, path, anchor) = forge_spend(&mut rng);
+        let mut builder =
+            Builder::new(BundleFlags::ENABLED, false, anchor).unwrap();
+        builder
+            .add_spend(fvk.clone(), Note::wrap(note), path)
+            .unwrap();
+        let recipient = Address::wrap(fvk.address_at(1u32, Scope::External));
+        builder
+            .add_output(recipient, NoteValue::from_raw(1000))
+            .unwrap();
+        let (bundle, _) = builder.build(&mut rng).unwrap().unwrap();
+        let tx = Transaction {
+            orchard_bundle: bundle.create_proof(&mut rng).unwrap(),
+            withdrawal: None,
+        };
+        let tx = authorization::sign_transaction(rng, &[ask], tx).unwrap();
+        let bundle = &tx.orchard_bundle;
+        assert_eq!(bundle.actions().len(), 2);
+        let mut without_auth = Vec::new();
+        bundle
+            .borsh_serialize_without_auth(&mut without_auth)
+            .unwrap();
+        // Flags, balance and anchor
+        assert_eq!(without_auth.len(), 2 * 212 + 1 + 8 + 32);
+
+        let decoded: Transaction =
+            serde_json::from_str(&serde_json::to_string(&tx).unwrap()).unwrap();
+        assert_eq!(decoded.txid(), tx.txid());
+        assert_eq!(
+            decoded.compute_authorized_hash(),
+            tx.compute_authorized_hash()
+        );
+        let ivk = fvk.to_ivk(Scope::External);
+        for tx in [&tx, &decoded] {
+            let notes = tx
+                .orchard_bundle
+                .decrypt_outputs_with_keys(std::slice::from_ref(&ivk));
+            let [(idx, note)] = &notes[..] else {
+                panic!("expected a single note")
+            };
+            assert_eq!(note.value(), Amount::from_grains(1000));
+            assert_eq!(note.recipient(), recipient);
+            assert_eq!(
+                note.cmx().0.to_bytes(),
+                tx.orchard_bundle.actions()[*idx].cmx().0.to_bytes()
+            );
+        }
     }
 
     /// The signatures cover the withdrawal, so nobody who relays a
@@ -2503,13 +2468,11 @@ mod spend_auth_tests {
         let mut builder = Builder::new_coinbase().unwrap();
         builder
             .add_output(
-                None,
                 Address::wrap(fvk.address_at(0u32, Scope::External)),
                 NoteValue::from_raw(70),
-                [0u8; 512],
             )
             .unwrap();
-        let (bundle, _) = builder.build(&mut rng, None).unwrap().unwrap();
+        let (bundle, _) = builder.build(&mut rng).unwrap().unwrap();
         let bundle = bundle.create_proof(&mut rng).unwrap();
         let parent = Some(crate::BlockHash([1; 32]));
         let sighash = crate::Coinbase::sighash(3, parent, &bundle);

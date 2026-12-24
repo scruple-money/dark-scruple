@@ -86,8 +86,8 @@ pub enum InvalidBlock {
     Parent(BlockHash),
     #[error("value leaves the shielded pool that never entered it")]
     PoolValue,
-    #[error("time does not match the referenced scruple block")]
-    Time,
+    #[error("time ({time}) is not after the ancestors' median ({median})")]
+    Time { time: u64, median: u64 },
     #[error("the bundle contains the same withdrawal already ({0})")]
     WithdrawalDuplicate(Txid),
     #[error("more than one withdrawal in a block")]

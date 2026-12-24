@@ -985,7 +985,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dark_scruple"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1028,7 +1028,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "borsh",
@@ -1066,7 +1066,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_cli"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1087,7 +1087,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_rpc_api"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "const-hex",
@@ -1102,7 +1102,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_types"
-version = "0.22.0"
+version = "0.23.0"
 dependencies = [
  "anyhow",
  "bech32",

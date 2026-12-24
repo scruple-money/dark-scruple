@@ -1,5 +1,12 @@
 //! Utility and convenience types and functions
 
+/// Seconds since the Unix epoch, according to the local clock
+pub(crate) fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |now| now.as_secs())
+}
+
 pub mod join_set {
     //! A set of tasks that can spawn new tasks while streaming task results.
     //! Like a [`tokio::task::JoinSet`], that provides seperate channels for

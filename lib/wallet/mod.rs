@@ -21,7 +21,7 @@ use tokio_stream::{StreamMap, wrappers::WatchStream};
 
 use crate::{
     chain::Chain,
-    db::{IncompatibleVersion, MIN_WALLET_DB_VERSION},
+    db::{IncompatibleVersion, MIN_DB_VERSION, MIN_WALLET_DB_VERSION},
     state::BlockEffects,
     types::{
         Amount, AmountOverflowError, BlockHash, Body, DepositAddress,
@@ -55,8 +55,6 @@ const COIN_TYPE: u32 = 0x5448_4f52;
 /// Receives everything but deposits
 const MAIN_ACCOUNT: u32 = 0;
 
-pub const MEMO_SIZE: usize = 512;
-
 /// Marker type for Wallet Env
 pub struct WalletEnv;
 
@@ -77,8 +75,6 @@ pub enum NoteOrigin {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct WalletNote {
     pub note: orchard::Note,
-    /// Without trailing zeros
-    pub memo: Vec<u8>,
     pub origin: NoteOrigin,
     /// Height of the block that created the note
     pub height: u32,
@@ -98,17 +94,14 @@ struct SpentNote {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct UnconfirmedNote {
     pub note: orchard::Note,
-    /// Without trailing zeros
-    pub memo: Vec<u8>,
     pub txid: Txid,
 }
 
 /// A shielded payment
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Payment {
     pub address: orchard::Address,
     pub value: Amount,
-    pub memo: [u8; MEMO_SIZE],
 }
 
 struct SelectedNotes {
@@ -121,14 +114,6 @@ struct SelectedNotes {
 struct ViewingKeys {
     fvk: orchard::FullViewingKey,
     ivks: [orchard::IncomingViewingKey; 2],
-}
-
-fn trim_memo(memo: &[u8; MEMO_SIZE]) -> Vec<u8> {
-    let len = memo
-        .iter()
-        .rposition(|byte| *byte != 0)
-        .map_or(0, |last| last + 1);
-    memo[..len].to_vec()
 }
 
 #[derive(Clone)]
@@ -158,6 +143,9 @@ pub struct Wallet {
         SerdeBincode<orchard::Nullifier>,
         SerdeBincode<SpentNote>,
     >,
+    /// What the transactions pay that this wallet created. Transactions do not
+    /// tell, not even to their sender. `None` if there is no shielded payment.
+    payments: DatabaseUnique<SerdeBincode<Txid>, SerdeBincode<Option<Payment>>>,
     /// Notes that are created by transactions in the mempool
     unconfirmed_notes: DatabaseUnique<
         SerdeBincode<orchard::Nullifier>,
@@ -173,7 +161,7 @@ pub struct Wallet {
 type SharedDbTxn<'a> = Rc<RwLock<Option<ShardTreeDbTxn<'a, WalletEnv>>>>;
 
 impl Wallet {
-    pub const NUM_DBS: u32 = ShardTreeDb::<WalletEnv>::NUM_DBS + 10;
+    pub const NUM_DBS: u32 = ShardTreeDb::<WalletEnv>::NUM_DBS + 11;
 
     pub fn new(path: &Path) -> Result<Self, Error> {
         std::fs::create_dir_all(path)?;
@@ -213,7 +201,8 @@ impl Wallet {
         };
         let mut rwtxn = env.write_txn()?;
         let version = DatabaseUnique::create(&env, &mut rwtxn, "version")?;
-        match version.try_get(&rwtxn, &())? {
+        let old_version = version.try_get(&rwtxn, &())?;
+        match old_version {
             Some(version) if version < MIN_WALLET_DB_VERSION => {
                 return Err(IncompatibleVersion {
                     version,
@@ -240,6 +229,17 @@ impl Wallet {
             DatabaseUnique::create(&env, &mut rwtxn, "unconfirmed_notes")?;
         let unconfirmed_spends =
             DatabaseUnique::create(&env, &mut rwtxn, "unconfirmed_spends")?;
+        let payments = DatabaseUnique::create(&env, &mut rwtxn, "payments")?;
+        if old_version.is_some_and(|version| version < MIN_DB_VERSION) {
+            // The notes belong to a blockchain that was replaced, and their
+            // encoding changed. Keep the seed and the addresses. Syncing
+            // disconnects the old blocks.
+            notes.clear(&mut rwtxn)?;
+            spent_notes.clear(&mut rwtxn)?;
+            unconfirmed_notes.clear(&mut rwtxn)?;
+            unconfirmed_spends.clear(&mut rwtxn)?;
+            version.put(&mut rwtxn, &(), &*VERSION)?;
+        }
         rwtxn.commit()?;
         Ok(Self {
             env,
@@ -251,6 +251,7 @@ impl Wallet {
             note_commitments,
             notes,
             spent_notes,
+            payments,
             unconfirmed_notes,
             unconfirmed_spends,
             _version: version,
@@ -526,7 +527,6 @@ impl Wallet {
                 &note.nullifier(&fvk),
                 &WalletNote {
                     note,
-                    memo: Vec::new(),
                     origin: NoteOrigin::Deposit(address),
                     height,
                     account,
@@ -564,9 +564,7 @@ impl Wallet {
                 }
             }
             let mut ours = HashSet::new();
-            for (idx, _, note, _, memo) in
-                bundle.decrypt_outputs_with_keys(&keys.ivks)
-            {
+            for (idx, note) in bundle.decrypt_outputs_with_keys(&keys.ivks) {
                 if note.value() == Amount::ZERO {
                     continue;
                 }
@@ -577,7 +575,6 @@ impl Wallet {
                     &note.nullifier(&keys.fvk),
                     &WalletNote {
                         note,
-                        memo: trim_memo(&memo),
                         origin,
                         height,
                         account: MAIN_ACCOUNT,
@@ -643,20 +640,14 @@ impl Wallet {
                     self.unconfirmed_spends.put(rwtxn, nullifier, &txid)?;
                 }
             }
-            for (_, _, note, _, memo) in
-                bundle.decrypt_outputs_with_keys(&keys.ivks)
-            {
+            for (_, note) in bundle.decrypt_outputs_with_keys(&keys.ivks) {
                 if note.value() == Amount::ZERO {
                     continue;
                 }
                 self.unconfirmed_notes.put(
                     rwtxn,
                     &note.nullifier(&keys.fvk),
-                    &UnconfirmedNote {
-                        note,
-                        memo: trim_memo(&memo),
-                        txid,
-                    },
+                    &UnconfirmedNote { note, txid },
                 )?;
             }
         }
@@ -889,35 +880,19 @@ impl Wallet {
     where
         R: orchard::CryptoRng,
     {
-        let bundle = &original.orchard_bundle;
+        let txid = original.txid();
         let payment = {
             let rotxn = self.env.read_txn()?;
-            let fvk = self.get_full_viewing_key(&rotxn, MAIN_ACCOUNT)?;
-            let change: HashSet<usize> = bundle
-                .decrypt_outputs_with_keys(&[
-                    fvk.to_ivk(orchard::Scope::Internal)
-                ])
-                .into_iter()
-                .map(|(idx, ..)| idx)
-                .collect();
-            bundle
-                .recover_outputs_with_ovks(&[
-                    fvk.to_ovk(orchard::Scope::Internal)
-                ])
-                .into_iter()
-                .find(|(idx, ..)| !change.contains(idx))
-                .map(|(_, _, note, address, memo)| Payment {
-                    address,
-                    value: note.value(),
-                    memo,
-                })
+            self.payments
+                .try_get(&rotxn, &txid)?
+                .ok_or(Error::NotOurs(txid))?
         };
         self.build_transaction(
             &mut rng,
             payment,
             original.withdrawal,
             fee,
-            Some(original.txid()),
+            Some(txid),
         )
     }
 
@@ -969,7 +944,7 @@ impl Wallet {
             anchor,
         )?;
         let mut signing_keys = Vec::new();
-        let ovk = {
+        {
             let rotxn = self.env.read_txn()?;
             let mut accounts = HashSet::new();
             for (note, path) in notes {
@@ -986,41 +961,31 @@ impl Wallet {
                     ));
                 }
             }
-            self.get_full_viewing_key(&rotxn, MAIN_ACCOUNT)?
-                .to_ovk(orchard::Scope::Internal)
-        };
-        if let Some(Payment {
-            address,
-            value,
-            memo,
-        }) = payment
-        {
+        }
+        if let Some(Payment { address, value }) = &payment {
             builder.add_output(
-                Some(ovk.clone()),
-                address,
+                *address,
                 orchard::NoteValue::from_raw(value.to_grains()),
-                memo,
             )?;
         }
         builder.add_output(
-            Some(ovk.clone()),
             change_address,
             orchard::NoteValue::from_raw(change.to_grains()),
-            [0; MEMO_SIZE],
         )?;
-        let (orchard_bundle, _metadata) = builder
-            .build(&mut rng, Some(ovk))?
-            .expect("the bundle has outputs");
+        let (orchard_bundle, _metadata) =
+            builder.build(&mut rng)?.expect("the bundle has outputs");
         let transaction = Transaction {
             orchard_bundle,
             withdrawal,
         }
         .create_proof(&mut rng)?;
-        Ok(authorization::sign_transaction(
-            rng,
-            &signing_keys,
-            transaction,
-        )?)
+        let transaction =
+            authorization::sign_transaction(rng, &signing_keys, transaction)?;
+        let mut rwtxn = self.env.write_txn()?;
+        self.payments
+            .put(&mut rwtxn, &transaction.txid(), &payment)?;
+        rwtxn.commit()?;
+        Ok(transaction)
     }
 
     pub fn get_balance(&self) -> Result<Balance, Error> {

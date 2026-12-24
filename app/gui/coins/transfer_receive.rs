@@ -7,7 +7,6 @@ use eframe::egui::{self, Button};
 use crate::{
     app::App,
     gui::util::{Task, UiExt as _, amount_edit},
-    rpc_server::encode_memo,
 };
 
 #[derive(Default)]
@@ -15,7 +14,6 @@ struct Transfer {
     dest: String,
     amount: String,
     fee: String,
-    memo: String,
     task: Task<String>,
 }
 
@@ -28,32 +26,24 @@ impl Transfer {
         );
         amount_edit(ui, &mut self.amount, "amount");
         amount_edit(ui, &mut self.fee, "fee");
-        ui.add(
-            egui::TextEdit::singleline(&mut self.memo)
-                .hint_text("memo, only visible to the recipient (optional)")
-                .desired_width(250.),
-        );
         let dest = self.dest.trim().parse::<ShieldedAddress>().ok();
         let amount = self.amount.parse::<Amount>().ok();
         let fee = self.fee.parse::<Amount>().ok();
-        let memo = encode_memo(&self.memo).ok();
-        let input = app.zip(dest).zip(amount).zip(fee).zip(memo);
+        let input = app.zip(dest).zip(amount).zip(fee);
         if ui
             .add_enabled(
                 input.is_some() && !self.task.is_running(),
                 Button::new("transfer"),
             )
             .clicked()
-            && let Some(((((app, dest), value), fee), memo)) = input
+            && let Some((((app, dest), value), fee)) = input
         {
             let payment = Payment {
                 address: dest,
                 value,
-                memo,
             };
             self.dest.clear();
             self.amount.clear();
-            self.memo.clear();
             self.task.start(app, move |app| {
                 let txid = app.send(Some(payment), None, fee)?;
                 Ok(format!("Sent transaction {txid}"))

@@ -75,9 +75,6 @@ pub enum Command {
         value_grains: u64,
         #[arg(long)]
         fee_grains: u64,
-        /// Message that only the recipient can read
-        #[arg(long)]
-        memo: Option<String>,
     },
     /// Burn funds in order to withdraw them to a scruple address. The address
     /// and the amount are public.
@@ -224,10 +221,9 @@ where
             dest,
             value_grains,
             fee_grains,
-            memo,
         } => {
             let res = rpc_client
-                .create_transfer(dest, value_grains, fee_grains, memo)
+                .create_transfer(dest, value_grains, fee_grains)
                 .await?;
             res.to_string()
         }

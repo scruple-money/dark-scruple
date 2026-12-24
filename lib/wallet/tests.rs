@@ -1,7 +1,7 @@
 use crate::{
     chain::SubmitTransactionError,
     consensus::WITHDRAWAL_WINDOW,
-    mempool::Rejected,
+    mempool::{Rejected, min_relay_fee},
     state::{InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
     types::{Amount, Coinbase, Deposit, Payout, Transaction, Withdrawal},
@@ -102,11 +102,6 @@ fn lifecycle() {
     let payment = Payment {
         address: bob.get_new_address().unwrap(),
         value: Amount::from_grains(30_000),
-        memo: {
-            let mut memo = [0; 512];
-            memo[..5].copy_from_slice(b"hello");
-            memo
-        },
     };
     let fee = Amount::from_grains(10_000);
     assert!(matches!(
@@ -125,7 +120,7 @@ fn lifecycle() {
     assert!(!test.chain.submit_transaction(&transfer).unwrap());
     sync();
     assert_eq!(balance(&alice), (100_000, 0));
-    assert_eq!(bob.get_unconfirmed_notes().unwrap()[0].memo, b"hello");
+    assert_eq!(bob.get_unconfirmed_notes().unwrap().len(), 1);
     let before_transfer = test.summary();
     let coinbase = test.coinbase(miner.get_internal_address().unwrap(), 10_000);
     test.try_mine(MainEvents::default(), coinbase, vec![transfer.clone()])
@@ -139,7 +134,6 @@ fn lifecycle() {
         panic!("expected a single note")
     };
     assert_eq!(note.origin, NoteOrigin::Transaction(transfer.txid()));
-    assert_eq!(note.memo, b"hello");
     assert_eq!(test.summary().1, Amount::from_grains(100_000));
 
     // The same notes cannot be spent again
@@ -273,8 +267,11 @@ fn withdrawals_compete_in_the_mempool() {
 
     // Blocks can include withdrawals, so only a higher fee replaces one
     let cheap = alice
-        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(9000))
+        .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(796))
         .unwrap();
+    let size = cheap.canonical_size().unwrap();
+    assert_eq!(size, 7967);
+    assert_eq!(min_relay_fee(size), grains(797));
     assert!(matches!(submit(&cheap), Err(Rejected::MinRelayFee { .. })));
     let first = alice
         .create_transaction(&mut rng, None, Some(withdrawal(1)), grains(10_000))
@@ -386,12 +383,9 @@ fn bump_payment() {
         .unwrap();
     test.mine_empty(ANCHOR_DEPTH as usize);
     alice.sync(&test.chain).unwrap();
-    let mut memo = [0; 512];
-    memo[..5].copy_from_slice(b"hello");
     let payment = Payment {
         address: bob.get_new_address().unwrap(),
         value: Amount::from_grains(30_000),
-        memo,
     };
     let original = alice
         .create_transaction(
@@ -407,6 +401,14 @@ fn bump_payment() {
     ));
     test.chain.submit_transaction(&original).unwrap();
     alice.sync(&test.chain).unwrap();
+    // Another wallet with the same seed does not know the payment, and must
+    // not replace it with a transaction that pays nobody
+    let restored = test.new_wallet("restored", 1);
+    restored.sync(&test.chain).unwrap();
+    assert!(matches!(
+        restored.bump_fee(&mut rng, &original, Amount::from_grains(20_000)),
+        Err(Error::NotOurs(_))
+    ));
     let bumped = alice
         .bump_fee(&mut rng, &original, Amount::from_grains(20_000))
         .unwrap();
@@ -424,5 +426,43 @@ fn bump_payment() {
     };
     assert_eq!(note.txid, bumped.txid());
     assert_eq!(note.note.value(), Amount::from_grains(30_000));
-    assert_eq!(note.memo, b"hello");
+}
+
+/// A wallet of an older version keeps its seed and addresses, but forgets the
+/// notes of the blockchain that was replaced
+#[test]
+fn upgrade_keeps_the_seed() {
+    let dir = temp_dir::TempDir::new().unwrap();
+    let open = || Wallet::new(dir.path()).unwrap();
+    let old_chain = TestChain::new();
+    let wallet = open();
+    wallet.set_seed(&[1; 64]).unwrap();
+    old_chain
+        .try_mine(deposit(&wallet, 7000), Coinbase::default(), vec![])
+        .unwrap();
+    old_chain.mine_empty(2);
+    wallet.sync(&old_chain.chain).unwrap();
+    assert_eq!(balance(&wallet).0, 7000);
+    let addresses = wallet.get_deposit_addresses().unwrap();
+    {
+        let mut rwtxn = wallet.env.write_txn().unwrap();
+        let old_version = crate::types::Version {
+            major: 0,
+            minor: 22,
+            patch: 0,
+        };
+        wallet._version.put(&mut rwtxn, &(), &old_version).unwrap();
+        rwtxn.commit().unwrap();
+    }
+    drop(wallet);
+
+    let wallet = open();
+    assert!(wallet.get_notes().unwrap().is_empty());
+    assert_eq!(wallet.get_deposit_addresses().unwrap(), addresses);
+    let new_chain = TestChain::new();
+    new_chain
+        .try_mine(deposit(&wallet, 9000), Coinbase::default(), vec![])
+        .unwrap();
+    wallet.sync(&new_chain.chain).unwrap();
+    assert_eq!(balance(&wallet).0, 9000);
 }

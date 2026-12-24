@@ -43,10 +43,7 @@ fn build_forged_transaction() -> Transaction {
     let mut builder =
         o::Builder::new(o::BundleFlags::ENABLED, false, anchor).unwrap();
     builder.add_spend(fvk.clone(), note, path).unwrap();
-    let (orchard_bundle, _) = builder
-        .build(&mut rng, Some(fvk.to_ovk(o::Scope::Internal)))
-        .unwrap()
-        .unwrap();
+    let (orchard_bundle, _) = builder.build(&mut rng).unwrap().unwrap();
     let transaction = Transaction {
         orchard_bundle,
         withdrawal: Some(Withdrawal {

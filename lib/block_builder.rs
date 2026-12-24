@@ -29,6 +29,10 @@ pub enum Error {
     Wallet(#[from] wallet::Error),
 }
 
+/// How long to keep the time of a block that is being mined. Changing it
+/// changes the block, which interrupts the miners of a pool.
+const TIME_REFRESH_SECS: u64 = 10;
+
 /// Creating a coinbase takes a while, so it is reused as long as possible
 struct CachedCoinbase {
     prev_side_hash: Option<BlockHash>,
@@ -56,6 +60,8 @@ impl BlockTemplate {
 pub struct BlockBuilder {
     chain: Chain,
     coinbase: Option<CachedCoinbase>,
+    /// Time of the last block, and its parent
+    time: Option<(Option<BlockHash>, u64)>,
     /// Receives the fees
     wallet: Wallet,
 }
@@ -65,6 +71,7 @@ impl BlockBuilder {
         Self {
             chain,
             coinbase: None,
+            time: None,
             wallet,
         }
     }
@@ -96,14 +103,11 @@ impl BlockBuilder {
         let mut rng = rand::rng();
         let mut builder = orchard::Builder::new_coinbase()?;
         builder.add_output(
-            None,
             self.wallet.get_internal_address()?,
             orchard::NoteValue::from_raw(fees.to_grains()),
-            [0; wallet::MEMO_SIZE],
         )?;
-        let (bundle, _metadata) = builder
-            .build(&mut rng, None)?
-            .expect("the bundle has an output");
+        let (bundle, _metadata) =
+            builder.build(&mut rng)?.expect("the bundle has an output");
         let bundle = bundle.create_proof(&mut rng)?;
         let sighash = Coinbase::sighash(height, prev_side_hash, &bundle);
         let coinbase = Coinbase {
@@ -121,9 +125,20 @@ impl BlockBuilder {
         Ok(coinbase)
     }
 
-    /// The next block. Returns the same block again unless something changed.
+    /// The next block. Returns the same block again unless something changed,
+    /// or its time is too old.
     pub fn build(&mut self) -> Result<BlockTemplate, Error> {
-        let candidate = self.chain.get_candidate(MAIN_REF_CONFIRMATIONS)?;
+        let mut candidate = self.chain.get_candidate(MAIN_REF_CONFIRMATIONS)?;
+        match self.time {
+            Some((parent, time))
+                if parent == candidate.prev_side_hash
+                    && candidate.time.saturating_sub(time)
+                        < TIME_REFRESH_SECS =>
+            {
+                candidate.time = time;
+            }
+            _ => self.time = Some((candidate.prev_side_hash, candidate.time)),
+        }
         let body = Body {
             coinbase: self.get_coinbase(&candidate)?,
             transactions: candidate.transactions.clone(),

@@ -364,8 +364,6 @@ pub mod wallet {
         pub address: Option<ShieldedAddress>,
         /// `None` if unconfirmed
         pub height: Option<u32>,
-        /// UTF-8 memo, if there is one
-        pub memo: Option<String>,
         pub origin: NoteOrigin,
         pub txid: Option<Txid>,
         pub value_grains: u64,
@@ -439,7 +437,6 @@ pub mod wallet {
             dest: ShieldedAddress,
             value_grains: u64,
             fee_grains: u64,
-            memo: Option<String>,
         ) -> RpcResult<Txid>;
 
         /// Burn funds in order to withdraw them to a scruple address.

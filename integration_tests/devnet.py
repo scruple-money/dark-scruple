@@ -328,11 +328,11 @@ def test_chain(dir):
     paid = COIN // 2
     txid = alice.cli(
         "create-transfer", bob.cli("get-new-address"), "--value-grains", paid,
-        "--fee-grains", FEE, "--memo", "hello bob",
+        "--fee-grains", FEE,
     )  # fmt: skip
     wait_for("payment is confirmed", lambda: bob.balance() == paid)
     [note] = bob.json("get-wallet-notes")
-    assert note["memo"] == "hello bob" and note["txid"] == txid, note
+    assert note["txid"] == txid, note
     wait_for("fee is collected", lambda: alice.balance() == value - paid)
     origins = {note["origin"] for note in alice.json("get-wallet-notes")}
     assert "coinbase" in origins, origins

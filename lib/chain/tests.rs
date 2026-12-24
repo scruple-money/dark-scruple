@@ -8,12 +8,15 @@ use scruple::{
 };
 
 use crate::{
-    chain::{Chain, Error},
+    chain::{Chain, Error, RESERVED_BODY_SIZE},
+    consensus::MAX_FUTURE_BLOCK_TIME,
+    state::InvalidBlock,
     test_util::{MockScruple, TestChain, dummy_aux_proof},
     types::{
         AuxProof, Block, BlockHash, Body, Header, MainBlockHash, MainRef,
         orchard::Anchor,
     },
+    util::unix_time,
 };
 
 fn header(
@@ -27,7 +30,7 @@ fn header(
         height: parent.map_or(0, |(height, _)| height + 1),
         prev_side_hash: parent_hash,
         main_ref,
-        time: main_ref.height,
+        time: parent.map_or(1, |(height, _)| u64::from(height) + 2),
         bits: chain.archive().next_bits(&rotxn, parent_hash).unwrap(),
         merkle_root: Body::default().compute_merkle_root(),
         orchard_root: Anchor::empty_tree(),
@@ -118,6 +121,60 @@ fn proof_of_work_counts_for_a_single_block() {
     child.aux_proof =
         mine(chain, std::slice::from_ref(&child.header)).remove(0);
     assert!(chain.store_block(&child).unwrap());
+}
+
+/// The time of a block must exceed the median of its ancestors, and must not
+/// be too far in the future
+#[test]
+fn block_time_is_limited() {
+    let test = TestChain::new();
+    let chain = &test.chain;
+    let main_ref = MainRef::default();
+    let parent = (0..12)
+        .fold(None, |parent, _| Some(store(chain, parent, main_ref)))
+        .unwrap();
+    let try_store = |time: u64| {
+        let block = Block {
+            header: Header {
+                time,
+                ..header(chain, Some(parent), main_ref)
+            },
+            aux_proof: dummy_aux_proof(),
+            body: Body::default(),
+        };
+        chain.store_block(&block).unwrap_err()
+    };
+    // The times of the ancestors are 1 to 12, but only the last 11 count
+    let err = try_store(7);
+    assert!(err.is_peer_fault());
+    assert!(matches!(
+        err,
+        Error::InvalidBlock { source, .. }
+            if matches!(*source, InvalidBlock::Time { time: 7, median: 7 })
+    ));
+    let limit = unix_time() + MAX_FUTURE_BLOCK_TIME;
+    let err = try_store(limit + 100);
+    // The clock of either node may be wrong
+    assert!(!err.is_peer_fault() && !err.is_fatal());
+    assert!(matches!(err, Error::TimeInFuture { .. }));
+    // These get as far as the proof of work, which is missing
+    for time in [8, limit] {
+        assert!(matches!(try_store(time), Error::ProofOfWork { .. }));
+    }
+}
+
+/// A coinbase must fit into the space that transactions leave for it
+#[test]
+fn coinbase_fits_into_reserved_size() {
+    let test = TestChain::new();
+    let wallet = test.new_wallet("wallet", 1);
+    let address = wallet.get_internal_address().unwrap();
+    let body = Body {
+        coinbase: test.coinbase(address, 1),
+        transactions: Vec::new(),
+    };
+    let size = body.canonical_size().unwrap();
+    assert!(size <= RESERVED_BODY_SIZE, "{size}");
 }
 
 /// Store a block as if it had been mined

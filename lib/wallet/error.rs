@@ -47,6 +47,8 @@ pub enum Error {
     OrchardSpend(#[from] orchard::SpendError),
     #[error("failed to parse mnemonic seed phrase")]
     ParseMnemonic(#[source] bip39::ErrorKind),
+    #[error("this wallet did not create tx {0}, so what it pays is unknown")]
+    NotOurs(Txid),
     #[error("seed has already been set")]
     SeedAlreadyExists,
     #[error("too many addresses")]

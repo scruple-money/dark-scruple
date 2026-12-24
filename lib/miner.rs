@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 use scruple::{
@@ -28,7 +28,7 @@ use crate::{
     chain::{self, Chain},
     mainchain,
     types::{AuxProof, Hash, Network, ScrupleAddress},
-    util::ErrorChain,
+    util::{ErrorChain, unix_time},
     wallet::Wallet,
 };
 
@@ -184,10 +184,7 @@ impl Miner {
             let spacing = NetworkParams::for_network(network.into())
                 .target_block_time_secs;
             let timestamp = main_chain.tip()?.timestamp + spacing;
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_or(0, |now| now.as_secs());
-            if timestamp + 60 <= now + MAX_FUTURE_BLOCK_TIME {
+            if timestamp + 60 <= unix_time() + MAX_FUTURE_BLOCK_TIME {
                 scruple_block.header.timestamp = timestamp;
             }
         }
