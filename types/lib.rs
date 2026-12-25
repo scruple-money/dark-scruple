@@ -34,30 +34,6 @@ pub use transaction::{
 mod util;
 pub mod wallet;
 
-/// Scruple network that the chain is pegged to and merge-mined with
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-#[cfg_attr(
-    feature = "clap",
-    derive(clap::ValueEnum, strum::Display),
-    strum(serialize_all = "lowercase")
-)]
-pub enum Network {
-    Devnet,
-    #[default]
-    Mainnet,
-    Testnet,
-}
-
-impl From<Network> for scruple::params::Network {
-    fn from(network: Network) -> Self {
-        match network {
-            Network::Devnet => Self::Devnet,
-            Network::Mainnet => Self::Mainnet,
-            Network::Testnet => Self::Testnet,
-        }
-    }
-}
-
 /// Semver-compatible version
 #[derive(
     BorshSerialize,

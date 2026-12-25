@@ -1,0 +1,271 @@
+//! Several nodes that are connected to each other, and follow the same scruple
+//! chain
+
+use std::{
+    collections::HashSet,
+    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    time::{Duration, Instant},
+};
+
+use temp_dir::TempDir;
+
+use super::{Config, FatalErrorTx, Node};
+use crate::{
+    block_builder::BlockBuilder,
+    consensus::WITHDRAWAL_WINDOW,
+    test_util::{FakeScruple, MainEvents},
+    types::{Amount, BlockHash, Deposit, Payout, Transaction, Withdrawal},
+    util::unix_time,
+    wallet::{ANCHOR_DEPTH, Payment, Wallet},
+};
+
+const SLOT: u8 = 1;
+const FEE: u64 = 10_000;
+
+struct TestNode {
+    node: Node,
+    wallet: Wallet,
+    builder: BlockBuilder,
+    addr: SocketAddr,
+    /// Time of the last block. Blocks pretend to be slow, and therefore have to
+    /// be in the past, so that the difficulty stays low.
+    time: u64,
+    _dir: TempDir,
+}
+
+struct Network {
+    scruple: FakeScruple,
+    runtime: tokio::runtime::Runtime,
+    fatal_error_tx: FatalErrorTx,
+    _fatal_error_rx:
+        futures::channel::mpsc::UnboundedReceiver<super::TaskError>,
+}
+
+impl Network {
+    fn new() -> Self {
+        let (fatal_error_tx, _fatal_error_rx) =
+            futures::channel::mpsc::unbounded();
+        Self {
+            scruple: FakeScruple::new(),
+            runtime: tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap(),
+            fatal_error_tx,
+            _fatal_error_rx,
+        }
+    }
+
+    fn start(&self, seed: u8, peer: Option<&TestNode>) -> TestNode {
+        const MONTH: u64 = 30 * 24 * 60 * 60;
+        let dir = TempDir::new().unwrap();
+        let addr = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
+            .and_then(|socket| socket.local_addr())
+            .unwrap();
+        let config = Config {
+            datadir: dir.child("node"),
+            bind_addr: addr,
+            main_chain: self.scruple.main_chain(SLOT),
+            add_peers: peer.map(|peer| peer.addr.into()).into_iter().collect(),
+            server_names: HashSet::new(),
+        };
+        let node = {
+            let _guard = self.runtime.enter();
+            Node::new(config, &self.runtime, self.fatal_error_tx.clone())
+                .unwrap()
+        };
+        let wallet = Wallet::new(&dir.child("wallet")).unwrap();
+        wallet.set_seed(&[seed; 64]).unwrap();
+        TestNode {
+            builder: BlockBuilder::new(node.chain().clone(), wallet.clone()),
+            node,
+            wallet,
+            addr,
+            time: unix_time() - MONTH,
+            _dir: dir,
+        }
+    }
+
+    /// Mine a block with everything in the mempool, and prove its work
+    fn mine(&self, node: &mut TestNode) -> BlockHash {
+        node.time += 600;
+        let chain = node.node.chain();
+        let mut candidate = chain.get_candidate(0).unwrap();
+        candidate.time = node.time;
+        let template = node.builder.complete(candidate).unwrap();
+        let aux_proof = self
+            .scruple
+            .prove(chain.chain_id(), std::slice::from_ref(&template.header))
+            .remove(0);
+        let block = template.into_block(aux_proof);
+        assert!(chain.store_block(&block).unwrap());
+        assert!(chain.activate_best_chain().unwrap());
+        assert_eq!(node.tip(), Some(block.hash()));
+        block.hash()
+    }
+}
+
+impl TestNode {
+    fn tip(&self) -> Option<BlockHash> {
+        self.node.try_get_best_hash().unwrap()
+    }
+
+    /// Total balance
+    fn balance(&self) -> u64 {
+        self.wallet.sync(self.node.chain()).unwrap();
+        self.wallet.get_balance().unwrap().total.to_grains()
+    }
+
+    /// Value of all notes, and number of pending withdrawals
+    fn state(&self) -> (u64, usize) {
+        let chain = self.node.chain();
+        let rotxn = chain.env().read_txn().unwrap();
+        (
+            chain.state().get_pool_value(&rotxn).unwrap().to_grains(),
+            chain.state().get_pending_withdrawals(&rotxn).unwrap().len(),
+        )
+    }
+
+    fn send(
+        &self,
+        payment: Option<Payment>,
+        withdrawal: Option<Withdrawal>,
+    ) -> Transaction {
+        self.wallet.sync(self.node.chain()).unwrap();
+        let fee = Amount::from_grains(FEE);
+        let transaction = self
+            .wallet
+            .create_transaction(rand::rng(), payment, withdrawal, fee)
+            .unwrap();
+        self.node.submit_transaction(&transaction).unwrap();
+        transaction
+    }
+
+    fn deposit(&self, value: u64) -> MainEvents {
+        MainEvents {
+            deposits: vec![Deposit {
+                address: self.wallet.get_new_deposit_address().unwrap(),
+                value: Amount::from_grains(value),
+            }],
+            payouts: Vec::new(),
+        }
+    }
+}
+
+#[track_caller]
+fn wait_for(what: &str, condition: impl Fn() -> bool) {
+    const TIMEOUT: Duration = Duration::from_secs(60);
+    let start = Instant::now();
+    while !condition() {
+        assert!(start.elapsed() < TIMEOUT, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+#[test]
+fn nodes_agree_from_deposit_to_payout() {
+    let network = Network::new();
+    let scruple = &network.scruple;
+    let mut alice = network.start(1, None);
+    let bob = network.start(2, Some(&alice));
+    let agree = |nodes: &[&TestNode]| {
+        wait_for("nodes agree", || {
+            nodes.iter().all(|node| node.tip() == nodes[0].tip())
+        });
+    };
+
+    // Deposit. That of another slot is not ours.
+    scruple.add_events(SLOT + 1, &alice.deposit(5_000));
+    scruple.add_events(SLOT, &alice.deposit(100_000));
+    network.mine(&mut alice);
+    agree(&[&alice, &bob]);
+    assert_eq!((alice.balance(), bob.state()), (100_000, (100_000, 0)));
+
+    // Private payment. Alice mines it, so she gets her fee back.
+    for _ in 0..ANCHOR_DEPTH {
+        network.mine(&mut alice);
+    }
+    let payment = Payment {
+        address: bob.wallet.get_new_address().unwrap(),
+        value: Amount::from_grains(50_000),
+    };
+    alice.send(Some(payment), None);
+    network.mine(&mut alice);
+    agree(&[&alice, &bob]);
+    assert_eq!((alice.balance(), bob.balance()), (50_000, 50_000));
+
+    // Bob withdraws, and alice learns about it from him
+    for _ in 0..ANCHOR_DEPTH {
+        network.mine(&mut alice);
+    }
+    agree(&[&alice, &bob]);
+    let withdrawal = Withdrawal {
+        receiver: format!("xsl1:{}", "01".repeat(32)).parse().unwrap(),
+        payout: Amount::from_grains(20_000),
+    };
+    let txid = bob.send(None, Some(withdrawal)).txid();
+    wait_for("alice knows the withdrawal", || {
+        let chain = alice.node.chain();
+        let rotxn = chain.env().read_txn().unwrap();
+        chain.mempool().try_get(&rotxn, txid).unwrap().is_some()
+    });
+    network.mine(&mut alice);
+    agree(&[&alice, &bob]);
+    assert_eq!(alice.state(), (80_000, 1));
+    assert_eq!(bob.state(), (80_000, 1));
+
+    // Miners vote for the bundle once it is complete
+    assert_eq!(alice.builder.vote().unwrap()["vote"], "abstain");
+    for _ in 1..WITHDRAWAL_WINDOW {
+        network.mine(&mut alice);
+    }
+    assert_eq!(alice.builder.vote().unwrap()["vote"], "up");
+    let payout = MainEvents {
+        deposits: Vec::new(),
+        payouts: vec![Payout {
+            receiver: withdrawal.receiver,
+            value: withdrawal.payout,
+        }],
+    };
+    scruple.add_events(SLOT + 1, &payout);
+    network.mine(&mut alice);
+    assert_eq!(alice.state(), (80_000, 1));
+    scruple.add_events(SLOT, &payout);
+    network.mine(&mut alice);
+    agree(&[&alice, &bob]);
+    assert_eq!(alice.state(), (80_000, 0));
+    assert_eq!(bob.state(), (80_000, 0));
+    assert_eq!(bob.balance(), 20_000);
+
+    // Another node syncs from scratch, with bob's seed
+    let carol = network.start(2, Some(&alice));
+    agree(&[&alice, &bob, &carol]);
+    assert_eq!(carol.balance(), 20_000);
+
+    // Alice abandons the last block, and mines a better branch
+    let abandoned = alice.tip().unwrap();
+    alice.node.chain().invalidate_block(abandoned).unwrap();
+    assert_eq!(alice.state(), (80_000, 1));
+    network.mine(&mut alice);
+    network.mine(&mut alice);
+    agree(&[&alice, &bob, &carol]);
+    assert_eq!(bob.state(), (80_000, 0));
+
+    // Scruple abandons a block with a deposit. The nodes notice on their own.
+    let height = scruple.add_block(Vec::new()).height;
+    network.mine(&mut alice);
+    let before = alice.tip();
+    scruple.add_events(SLOT, &bob.deposit(7_000));
+    network.mine(&mut alice);
+    agree(&[&alice, &bob, &carol]);
+    assert_eq!(carol.state(), (87_000, 0));
+    scruple.rewind(height);
+    scruple.add_block(Vec::new());
+    for node in [&alice, &bob, &carol] {
+        wait_for("deposit is gone", || node.tip() == before);
+        assert_eq!(node.state(), (80_000, 0));
+    }
+    network.mine(&mut alice);
+    agree(&[&alice, &bob, &carol]);
+    assert_eq!((carol.balance(), carol.state()), (20_000, (80_000, 0)));
+}

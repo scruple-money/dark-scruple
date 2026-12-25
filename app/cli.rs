@@ -9,8 +9,10 @@ use std::{
 use clap::{Arg, Parser};
 use dark_scruple::{
     mainchain, miner, pool,
-    types::{Network, ScrupleAddress, net::DEFAULT_PORT},
+    types::{ScrupleAddress, net::DEFAULT_PORT},
 };
+
+use scruple::params::NetworkParams;
 
 use crate::util::saturating_pred_level;
 
@@ -28,8 +30,6 @@ pub struct Config {
     pub miner: miner::Config,
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
-    pub network_magic_override:
-        Option<dark_scruple::net::peer_message::MagicBytes>,
     pub pool: Option<pool::Config>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
@@ -53,7 +53,6 @@ impl Config {
             miner,
             mnemonic_seed_phrase_path,
             net_addr,
-            network_magic_override,
             pool,
             private_rpc_addr,
             rpc_addr,
@@ -82,9 +81,6 @@ impl Config {
             mnemonic_seed_phrase_path = mnemonic_seed_phrase_path.as_ref()
                 .map(|path| tracing::field::display(path.display())),
             %net_addr,
-            network_magic_override = network_magic_override.map(|magic|
-                tracing::field::display(const_hex::encode(magic))
-            ),
             pool = pool.as_ref().map(tracing::field::debug),
             %private_rpc_addr,
             %rpc_addr,
@@ -179,11 +175,6 @@ impl clap::Args for DatadirArg {
     }
 }
 
-#[inline(always)]
-fn parse_network_magic(s: &str) -> Result<[u8; 4], const_hex::FromHexError> {
-    const_hex::decode_to_array(s)
-}
-
 #[derive(Clone, Debug, Parser)]
 #[command(author, version, about, long_about = None)]
 pub(super) struct Cli {
@@ -236,12 +227,6 @@ pub(super) struct Cli {
     /// Socket address to use for P2P networking
     #[arg(default_value_t = DEFAULT_NET_ADDR, long, short)]
     net_addr: SocketAddr,
-    /// Set the network. Setting this may affect other defaults.
-    #[arg(default_value_t, long, value_enum)]
-    network: Network,
-    /// Manually provide the network magic bytes
-    #[arg(long, value_parser = parse_network_magic)]
-    network_magic: Option<[u8; 4]>,
     /// Have a scruple mining pool merge-mine this chain, and vote for its
     /// withdrawal bundles. This is the base URL of the pool, for example
     /// `http://pool.example:8334`.
@@ -261,11 +246,12 @@ pub(super) struct Cli {
     #[arg(long = "server-name")]
     server_names: Vec<String>,
     /// Data directory of the scruple node, which contains the RPC cookie.
-    /// Defaults to scruple's default data directory.
+    /// Defaults to the data directory of scruple's mainnet.
     #[arg(long)]
     scruple_datadir: Option<PathBuf>,
     /// Socket address of the scruple node's RPC server.
-    /// Defaults to scruple's default port for the network, on localhost.
+    /// This chain belongs to whichever network that node is part of.
+    /// Defaults to the port of scruple's mainnet, on localhost.
     #[arg(long)]
     scruple_rpc_addr: Option<SocketAddr>,
     /// Scruple drivechain slot that this chain uses
@@ -305,20 +291,20 @@ impl Cli {
             saturating_pred_level(self.log_level)
         };
         let wallet_dir = self.wallet_dir.unwrap_or_else(|| datadir.clone());
+        let mainnet = scruple::params::Network::Mainnet;
         let main_chain = mainchain::Config {
             rpc_addr: match self.scruple_rpc_addr {
                 Some(rpc_addr) => rpc_addr.to_string(),
-                None => match self.network {
-                    Network::Devnet | Network::Mainnet => "127.0.0.1:18332",
-                    Network::Testnet => "127.0.0.1:28332",
+                None => {
+                    let port =
+                        NetworkParams::for_network(mainnet).default_rpc_port;
+                    format!("127.0.0.1:{port}")
                 }
-                .to_owned(),
             },
             data_dir: match self.scruple_datadir {
                 Some(data_dir) => data_dir,
-                None => scruple::paths::default_data_dir(self.network.into()),
+                None => scruple::paths::default_data_dir(mainnet),
             },
-            network: self.network,
             slot: self.slot,
         };
         Ok(Config {
@@ -337,7 +323,6 @@ impl Cli {
             },
             mnemonic_seed_phrase_path: self.mnemonic_seed_phrase_path,
             net_addr: self.net_addr,
-            network_magic_override: self.network_magic,
             pool: self.pool.zip(self.pool_token).map(|(url, token)| {
                 pool::Config {
                     url,

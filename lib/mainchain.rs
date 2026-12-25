@@ -6,15 +6,16 @@ use std::{path::PathBuf, sync::Arc};
 
 use scruple::{
     drivechain_history::SlotBlock,
-    params::NetworkParams,
+    params::{Network, NetworkParams},
     pow::{genesis_randomx_seed, randomx_seed_height},
 };
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use thiserror::Error;
 
 use crate::types::{
     Amount, Deposit, DepositAddress, Hash, MainBlock, MainBlockHash, MainRef,
-    Network, Payout, ScrupleAddress,
+    Payout, ScrupleAddress,
 };
 
 /// None of these errors imply that a block is invalid: the scruple node
@@ -29,6 +30,8 @@ pub enum Error {
     Rpc { method: &'static str, err: String },
     #[error("scruple node: unexpected response to `{method}`")]
     UnexpectedResponse { method: &'static str },
+    #[error("scruple node: unknown network {0}")]
+    UnknownNetwork(Value),
 }
 
 #[derive(Clone, Debug)]
@@ -37,7 +40,6 @@ pub struct Config {
     pub rpc_addr: String,
     /// Data dir of the scruple node, which contains the RPC cookie
     pub data_dir: PathBuf,
-    pub network: Network,
     /// The drivechain slot that this chain is pegged to
     pub slot: u8,
 }
@@ -48,21 +50,87 @@ pub struct Tip {
     pub timestamp: u64,
 }
 
+/// Answers the requests of a [`MainChain`]
+pub trait Rpc: Send + Sync {
+    fn call(&self, method: &'static str, params: Value)
+    -> Result<Value, Error>;
+}
+
+/// The RPC server of a scruple node
+struct NodeRpc {
+    addr: String,
+    data_dir: PathBuf,
+}
+
+impl Rpc for NodeRpc {
+    fn call(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, Error> {
+        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+        // The cookie changes whenever the scruple node restarts
+        let cookie = scruple::rpc::read_rpc_cookie(&self.data_dir)
+            .map_err(Error::Cookie)?;
+        scruple::rpc::call_rpc_with_timeout(
+            &self.addr,
+            method,
+            params,
+            Some(&cookie),
+            Some(TIMEOUT),
+        )
+        .map_err(|err| Error::Rpc { method, err })
+    }
+}
+
+struct Inner {
+    rpc: Box<dyn Rpc>,
+    /// Of the network that the scruple node reports
+    params: NetworkParams,
+    slot: u8,
+}
+
 #[derive(Clone)]
 #[repr(transparent)]
-pub struct MainChain(Arc<Config>);
+pub struct MainChain(Arc<Inner>);
 
 fn parse_hash(value: &Value) -> Option<Hash> {
     const_hex::decode_to_array(value.as_str()?).ok()
 }
 
 impl MainChain {
-    pub fn new(config: Config) -> Self {
-        Self(Arc::new(config))
+    /// Fails if the scruple node is not available, since everything else
+    /// depends on which chain it follows
+    pub fn connect(config: Config) -> Result<Self, Error> {
+        let Config {
+            rpc_addr,
+            data_dir,
+            slot,
+        } = config;
+        let rpc = NodeRpc {
+            addr: rpc_addr,
+            data_dir,
+        };
+        Self::new(rpc, slot)
     }
 
-    pub fn network(&self) -> Network {
-        self.0.network
+    pub fn new<R>(rpc: R, slot: u8) -> Result<Self, Error>
+    where
+        R: Rpc + 'static,
+    {
+        let network = rpc.call("info", json!({}))?["network"].take();
+        let network = Network::deserialize(&network)
+            .map_err(|_| Error::UnknownNetwork(network))?;
+        Ok(Self(Arc::new(Inner {
+            rpc: Box::new(rpc),
+            params: NetworkParams::for_network(network),
+            slot,
+        })))
+    }
+
+    /// Name of the network that the scruple node is part of
+    pub fn network(&self) -> &'static str {
+        self.0.params.network.as_str()
     }
 
     pub fn slot(&self) -> u8 {
@@ -74,21 +142,7 @@ impl MainChain {
         method: &'static str,
         params: Value,
     ) -> Result<Value, Error> {
-        const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-        let Config {
-            rpc_addr, data_dir, ..
-        } = &*self.0;
-        // The cookie changes whenever the scruple node restarts
-        let cookie =
-            scruple::rpc::read_rpc_cookie(data_dir).map_err(Error::Cookie)?;
-        scruple::rpc::call_rpc_with_timeout(
-            rpc_addr,
-            method,
-            params,
-            Some(&cookie),
-            Some(TIMEOUT),
-        )
-        .map_err(|err| Error::Rpc { method, err })
+        self.0.rpc.call(method, params)
     }
 
     pub fn tip(&self) -> Result<Tip, Error> {
@@ -137,9 +191,7 @@ impl MainChain {
     /// `None` if the scruple node does not have the block that determines it.
     pub fn randomx_seed(&self, height: u64) -> Result<Option<Hash>, Error> {
         match randomx_seed_height(height) {
-            None => Ok(Some(genesis_randomx_seed(
-                &NetworkParams::for_network(self.network().into()),
-            ))),
+            None => Ok(Some(genesis_randomx_seed(&self.0.params))),
             Some(seed_height) => {
                 Ok(self.active_hash(seed_height)?.map(|hash| hash.0))
             }
@@ -203,27 +255,26 @@ impl MainChain {
     }
 
     pub fn format_address(&self, address: &ScrupleAddress) -> String {
-        address.format_for_network(self.network().into())
+        address.format_for_network(self.0.params.network)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_util::{MockScruple, TestChain};
+    use crate::test_util::FakeScruple;
 
     /// If the payout of another slot, or a bond, counted as one of this chain,
     /// then an identical withdrawal here would never be paid.
     #[test]
     fn only_events_of_this_slot_count() {
-        let scruple = MockScruple::new();
-        // Pegged to slot 0
-        let test = TestChain::with_scruple(&scruple);
+        let scruple = FakeScruple::new();
+        let main_chain = scruple.main_chain(0);
         let receiver = ScrupleAddress {
             version: 1,
             hash: [5; 32],
         };
-        let address = receiver.format_for_network(Network::Devnet.into());
+        let address = main_chain.format_address(&receiver);
         let paid = |slot: u8, value: u64| {
             json!({
                 "kind": "paid",
@@ -240,17 +291,13 @@ mod tests {
                 "amount": value,
             })
         };
-        let main_ref = scruple.add_block(
-            MainRef::default(),
-            vec![
-                paid(3, 50_000),
-                paid(0, 7_000),
-                deposit(3, 1),
-                deposit(0, 2),
-            ],
-        );
-        let main_block =
-            test.chain.main_chain().main_block(main_ref.hash).unwrap();
+        let main_ref = scruple.add_block(vec![
+            paid(3, 50_000),
+            paid(0, 7_000),
+            deposit(3, 1),
+            deposit(0, 2),
+        ]);
+        let main_block = main_chain.main_block(main_ref.hash).unwrap();
         assert_eq!(
             main_block.payouts,
             [Payout {
@@ -268,6 +315,41 @@ mod tests {
         assert_eq!((main_block.height, main_block.timestamp), (1, 1));
 
         let unknown = MainBlockHash([9; 32]);
-        assert!(test.chain.main_chain().main_block(unknown).is_err());
+        assert!(main_chain.main_block(unknown).is_err());
+    }
+
+    /// The chain is on whichever network the scruple node reports
+    #[test]
+    fn network_comes_from_scruple() {
+        struct Info(Value);
+
+        impl Rpc for Info {
+            fn call(
+                &self,
+                method: &'static str,
+                _params: Value,
+            ) -> Result<Value, Error> {
+                assert_eq!(method, "info");
+                Ok(self.0.clone())
+            }
+        }
+
+        let address = ScrupleAddress {
+            version: 1,
+            hash: [5; 32],
+        };
+        let mut addresses = std::collections::HashSet::new();
+        for network in ["mainnet", "testnet", "devnet"] {
+            let info = Info(json!({ "network": network }));
+            let main_chain = MainChain::new(info, 0).unwrap();
+            assert_eq!(main_chain.network(), network);
+            assert!(addresses.insert(main_chain.format_address(&address)));
+        }
+        for info in [json!({ "network": "other" }), json!({}), json!(null)] {
+            assert!(matches!(
+                MainChain::new(Info(info), 0),
+                Err(Error::UnknownNetwork(_))
+            ));
+        }
     }
 }

@@ -11,7 +11,7 @@ use sneed::Env;
 
 use crate::{
     chain::{self, Chain, SubmitTransactionError},
-    mainchain::{self, MainChain},
+    mainchain::MainChain,
     net::{DialKnownPeersHandle, Net},
     types::{
         BlockHash, MainRef, Transaction,
@@ -23,13 +23,13 @@ use crate::{
 pub mod error;
 pub use error::Error;
 mod net_task;
+#[cfg(test)]
+mod tests;
 
-#[derive(Debug)]
 pub struct Config {
     pub datadir: PathBuf,
     pub bind_addr: SocketAddr,
-    pub magic_bytes_override: Option<crate::net::peer_message::MagicBytes>,
-    pub main_chain: mainchain::Config,
+    pub main_chain: MainChain,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
 }
@@ -171,7 +171,6 @@ impl Node {
         let Config {
             datadir,
             bind_addr,
-            magic_bytes_override,
             main_chain,
             add_peers,
             server_names,
@@ -207,11 +206,10 @@ impl Node {
             unsafe { env_open_opts.flags(fast_flags) };
             unsafe { Env::open(&env_open_opts, &env_path) }?
         };
-        let chain = Chain::new(env, MainChain::new(main_chain))?;
+        let chain = Chain::new(env, main_chain)?;
         let (net, peer_info_rx, dial_known_peers_handle) = Net::new(
             runtime.handle(),
             chain.clone(),
-            magic_bytes_override,
             bind_addr,
             add_peers,
             server_names,

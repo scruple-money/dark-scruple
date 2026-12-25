@@ -231,7 +231,6 @@ fn main() -> anyhow::Result<()> {
         pool: config.pool,
         mnemonic_seed_phrase_path: config.mnemonic_seed_phrase_path,
         net_addr: config.net_addr,
-        network_magic_override: config.network_magic_override,
         server_names: config.server_names,
         wallet_dir: config.wallet_dir,
     };

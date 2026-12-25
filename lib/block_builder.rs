@@ -139,6 +139,13 @@ impl BlockBuilder {
             }
             _ => self.time = Some((candidate.prev_side_hash, candidate.time)),
         }
+        self.complete(candidate)
+    }
+
+    pub(crate) fn complete(
+        &mut self,
+        candidate: Candidate,
+    ) -> Result<BlockTemplate, Error> {
         let body = Body {
             coinbase: self.get_coinbase(&candidate)?,
             transactions: candidate.transactions.clone(),

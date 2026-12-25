@@ -14,9 +14,9 @@ use std::{
 };
 
 use scruple::{
-    crypto::{format_address_bech32m, generate_keypair_from_seed},
+    crypto::generate_keypair_from_seed,
     mergemine::{self, aux_leaf, aux_root, commitment_address},
-    params::{DUST_FLOOR, MAX_FUTURE_BLOCK_TIME, NetworkParams},
+    params::DUST_FLOOR,
     pow::{PowError, RandomXEngine, hash_meets_target},
     types::Block as ScrupleBlock,
 };
@@ -27,8 +27,8 @@ use crate::{
     block_builder::{self, BlockBuilder, BlockTemplate},
     chain::{self, Chain},
     mainchain,
-    types::{AuxProof, Hash, Network, ScrupleAddress},
-    util::{ErrorChain, unix_time},
+    types::{AuxProof, Hash, ScrupleAddress},
+    util::ErrorChain,
     wallet::Wallet,
 };
 
@@ -139,17 +139,17 @@ impl Miner {
             Vec::new()
         };
         let main_chain = self.chain.main_chain();
-        let network = main_chain.network();
         let root = aux_root(&leaves);
         let (address, amount) = match &self.config.scruple_payout {
             Some(address) => {
                 (main_chain.format_address(address), Some(DUST_FLOOR))
             }
             None => {
-                let commitment = commitment_address(&self.miner_pk, &root);
-                let address =
-                    format_address_bech32m(network.into(), 2, &commitment);
-                (address, None)
+                let commitment = ScrupleAddress {
+                    version: 2,
+                    hash: commitment_address(&self.miner_pk, &root),
+                };
+                (main_chain.format_address(&commitment), None)
             }
         };
         let scruple_template = main_chain.call(
@@ -176,18 +176,8 @@ impl Miner {
                 .ok()?,
             ))
         };
-        let (mut scruple_block, scruple_height, seed) =
+        let (scruple_block, scruple_height, seed) =
             parse_template().ok_or(Error::Template)?;
-        if network == Network::Devnet {
-            // Devnet mines much faster than the target block time. Pretend
-            // that it does not, so that its difficulty stays at the minimum.
-            let spacing = NetworkParams::for_network(network.into())
-                .target_block_time_secs;
-            let timestamp = main_chain.tip()?.timestamp + spacing;
-            if timestamp + 60 <= unix_time() + MAX_FUTURE_BLOCK_TIME {
-                scruple_block.header.timestamp = timestamp;
-            }
-        }
         Ok(Work {
             scruple_block,
             scruple_height,
@@ -288,6 +278,46 @@ impl Miner {
                     }
                     std::thread::sleep(RETRY_DELAY);
                 }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_util::TestChain;
+
+    /// The same work counts for both chains, whoever is paid by scruple
+    #[test]
+    fn mines_both_chains() {
+        const TIMEOUT: Duration = Duration::from_secs(120);
+        let payout = ScrupleAddress {
+            version: 1,
+            hash: [5; 32],
+        };
+        for scruple_payout in [None, Some(payout)] {
+            let test = TestChain::new();
+            let dir = temp_dir::TempDir::new().unwrap();
+            let config = Config {
+                hashes_per_sec: None,
+                scruple_payout,
+                vote: true,
+            };
+            let mut miner = Miner::new(
+                test.chain.clone(),
+                test.new_wallet("miner", 1),
+                config,
+                &dir.child("key"),
+            )
+            .unwrap();
+            let main_chain = test.chain.main_chain();
+            let start = Instant::now();
+            while test.tip().is_none()
+                || main_chain.tip().unwrap().main_ref.height == 0
+            {
+                assert!(start.elapsed() < TIMEOUT);
+                miner.mine_round(&AtomicBool::new(true)).unwrap();
             }
         }
     }

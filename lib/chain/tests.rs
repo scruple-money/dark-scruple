@@ -1,20 +1,10 @@
-use scruple::{
-    mergemine::{self, aux_leaf, aux_root, commitment_address},
-    params::NetworkParams,
-    pow::{RandomXEngine, genesis_randomx_seed, hash_meets_target},
-    types::{
-        Block as ScrupleBlock, BlockHeader, Transaction as ScrupleTransaction,
-    },
-};
-
 use crate::{
     chain::{Chain, Error, RESERVED_BODY_SIZE},
     consensus::MAX_FUTURE_BLOCK_TIME,
     state::InvalidBlock,
-    test_util::{MockScruple, TestChain, dummy_aux_proof},
+    test_util::{FakeScruple, TestChain, dummy_aux_proof},
     types::{
-        AuxProof, Block, BlockHash, Body, Header, MainBlockHash, MainRef,
-        orchard::Anchor,
+        Block, BlockHash, Body, Header, MainBlockHash, MainRef, orchard::Anchor,
     },
     util::unix_time,
 };
@@ -37,52 +27,6 @@ fn header(
     }
 }
 
-/// Create a single proof of work that commits to all of the headers.
-/// Returns the proof for each of them.
-fn mine(chain: &Chain, headers: &[Header]) -> Vec<AuxProof> {
-    const HEIGHT: u64 = 1;
-    let miner_pk = [7; 83];
-    let leaves: Vec<_> = headers
-        .iter()
-        .map(|header| aux_leaf(chain.chain_id(), &header.hash().0))
-        .collect();
-    let address = commitment_address(&miner_pk, &aux_root(&leaves));
-    let transactions =
-        vec![ScrupleTransaction::new_coinbase_to(HEIGHT, 2, address, 1)];
-    let mut block = ScrupleBlock {
-        header: BlockHeader {
-            version: 1,
-            prev_hash: [0; 32],
-            merkle_root: ScrupleBlock::compute_merkle_root(&transactions),
-            timestamp: 0,
-            target_bits: 0,
-            nonce: 0,
-        },
-        transactions,
-    };
-    let network = chain.main_chain().network();
-    let seed =
-        genesis_randomx_seed(&NetworkParams::for_network(network.into()));
-    let mut engine = RandomXEngine::new();
-    loop {
-        let hash = engine.hash_header(seed, &block.header).unwrap();
-        if headers
-            .iter()
-            .all(|header| hash_meets_target(&hash, header.bits).unwrap())
-        {
-            break;
-        }
-        block.header.nonce += 1;
-    }
-    (0..leaves.len())
-        .map(|idx| {
-            AuxProof(mergemine::AuxProof::build(
-                &block, HEIGHT, miner_pk, &leaves, idx,
-            ))
-        })
-        .collect()
-}
-
 /// The work of a block must not count for its descendants as well
 #[test]
 fn proof_of_work_counts_for_a_single_block() {
@@ -95,7 +39,9 @@ fn proof_of_work_counts_for_a_single_block() {
     let mut child = header(chain, None, main_ref);
     child.height = 1;
     child.prev_side_hash = Some(BlockHash(parent.hash().0));
-    let proofs = mine(chain, &[parent.clone(), child.clone()]);
+    let proofs = test
+        .scruple
+        .prove(chain.chain_id(), &[parent.clone(), child.clone()]);
     let [parent, child] =
         [(parent, &proofs[0]), (child, &proofs[1])].map(|(header, proof)| {
             Block {
@@ -118,8 +64,10 @@ fn proof_of_work_counts_for_a_single_block() {
         Err(Error::ProofOfWork { .. })
     ));
     // It has to be mined by itself
-    child.aux_proof =
-        mine(chain, std::slice::from_ref(&child.header)).remove(0);
+    child.aux_proof = test
+        .scruple
+        .prove(chain.chain_id(), std::slice::from_ref(&child.header))
+        .remove(0);
     assert!(chain.store_block(&child).unwrap());
 }
 
@@ -199,14 +147,8 @@ fn store(
 /// an active scruple block
 #[test]
 fn unknown_scruple_block_does_not_stall() {
-    let scruple = MockScruple::new();
-    let main_refs: Vec<_> =
-        std::iter::successors(Some(MainRef::default()), |parent| {
-            Some(scruple.add_block(*parent, Vec::new()))
-        })
-        .skip(1)
-        .take(3)
-        .collect();
+    let scruple = FakeScruple::new();
+    let main_refs = [(); 3].map(|()| scruple.add_block(Vec::new()));
     for unknown_height in 1..=2 {
         let test = TestChain::with_scruple(&scruple);
         let chain = &test.chain;
@@ -234,4 +176,15 @@ fn unknown_scruple_block_does_not_stall() {
         assert!(chain.activate_best_chain().unwrap());
         assert_eq!(test.tip(), Some(good));
     }
+}
+
+/// The network is not configured anywhere, so a data directory must not be
+/// used with the scruple node of another one, or with another slot
+#[test]
+fn data_belongs_to_a_single_chain() {
+    let test = TestChain::new();
+    let env = test.chain.env().clone();
+    let open = |slot| Chain::new(env.clone(), test.scruple.main_chain(slot));
+    assert!(open(0).is_ok());
+    assert!(matches!(open(1), Err(Error::WrongChain { .. })));
 }

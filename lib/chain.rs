@@ -11,25 +11,23 @@
 
 use std::sync::Arc;
 
+use heed::types::SerdeBincode;
 use parking_lot::Mutex;
 use scruple::pow::SharedVerifier;
 use serde::{Deserialize, Serialize};
-use sneed::{Env, RoTxn, RwTxn};
+use sneed::{DatabaseUnique, Env, RoTxn, RwTxn, UnitKey};
 use thiserror::Error;
 
 use crate::{
     archive::{self, Archive},
-    consensus::{
-        self, MAX_BODY_SIZE, MAX_FUTURE_BLOCK_TIME, TARGET_BLOCK_TIME_SECS,
-        Work,
-    },
+    consensus::{self, MAX_BODY_SIZE, MAX_FUTURE_BLOCK_TIME, Work},
     db,
     mainchain::{self, MainChain},
     mempool::{self, MemPool},
     state::{self, InvalidBlock, InvalidTransaction, State},
     types::{
         Amount, Block, BlockHash, Body, Hash, Header, MainBlock, MainBlockHash,
-        MainRef, Network, PendingWithdrawal, Transaction, authorization,
+        MainRef, PendingWithdrawal, Transaction, authorization,
     },
     util::{ErrorChain, unix_time},
 };
@@ -75,6 +73,12 @@ pub enum Error {
     /// The block may become acceptable later
     #[error("block {block_hash} is from the future (time: {time})")]
     TimeInFuture { block_hash: BlockHash, time: u64 },
+    #[error(
+        "`{}` belongs to another scruple network or drivechain slot, so this \
+         one needs another data directory",
+        .db_path.display()
+    )]
+    WrongChain { db_path: std::path::PathBuf },
 }
 
 db::impl_from_db_errors!(Error);
@@ -94,7 +98,8 @@ impl Error {
             | Self::MissingParent(_)
             | Self::RandomXSeed { .. }
             | Self::State(_)
-            | Self::TimeInFuture { .. } => false,
+            | Self::TimeInFuture { .. }
+            | Self::WrongChain { .. } => false,
         }
     }
 
@@ -104,7 +109,8 @@ impl Error {
             Self::Archive(_)
             | Self::Db(_)
             | Self::MemPool(_)
-            | Self::State(_) => true,
+            | Self::State(_)
+            | Self::WrongChain { .. } => true,
             Self::InvalidBlock { .. }
             | Self::InvalidCandidate(_)
             | Self::KnownInvalid(_)
@@ -226,7 +232,7 @@ pub(crate) fn select_transactions(
 
 impl Chain {
     pub const NUM_DBS: u32 =
-        Archive::NUM_DBS + MemPool::NUM_DBS + State::NUM_DBS;
+        Archive::NUM_DBS + MemPool::NUM_DBS + State::NUM_DBS + 1;
 
     /// Bounds the response to a request for blocks. At least one block is
     /// always included.
@@ -240,6 +246,21 @@ impl Chain {
     ) -> Result<Self, Error> {
         let chain_id =
             consensus::chain_id(main_chain.network(), main_chain.slot());
+        {
+            let mut rwtxn = env.write_txn()?;
+            let db: DatabaseUnique<UnitKey, SerdeBincode<Hash>> =
+                DatabaseUnique::create(&env, &mut rwtxn, "chain_id")?;
+            match db.try_get(&rwtxn, &())? {
+                Some(stored) if stored != chain_id => {
+                    return Err(Error::WrongChain {
+                        db_path: env.path().to_path_buf(),
+                    });
+                }
+                Some(_) => (),
+                None => db.put(&mut rwtxn, &(), &chain_id)?,
+            }
+            rwtxn.commit()?;
+        }
         Ok(Self {
             archive: Archive::new(&env)?,
             mempool: MemPool::new(&env)?,
@@ -922,16 +943,6 @@ impl Chain {
         }
         drop(rotxn);
         let mut time = unix_time();
-        if self.main_chain.network() == Network::Devnet {
-            // Devnet mines much faster than the target block time. Pretend
-            // that it does not, so that the difficulty stays low. Scruple's
-            // devnet starts in the past, which leaves enough time.
-            let pretended = match &parent {
-                Some((_, parent)) => parent.time + TARGET_BLOCK_TIME_SECS,
-                None => self.get_main_block(main_ref.hash)?.timestamp,
-            };
-            time = time.min(pretended);
-        }
         if let Some(median_time) = median_time {
             time = time.max(median_time + 1);
         }

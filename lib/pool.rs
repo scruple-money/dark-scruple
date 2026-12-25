@@ -476,7 +476,10 @@ pub fn spawn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{Body, Header, MainRef, orchard};
+    use crate::{
+        test_util::TestChain,
+        types::{Body, Header, MainRef, orchard},
+    };
 
     fn template(height: u32) -> (HeaderHash, BlockTemplate) {
         let body = Body::default();
@@ -520,5 +523,42 @@ mod tests {
             vote: true,
         };
         assert!(!format!("{config:?}").contains("secret"));
+    }
+
+    /// A pool mines a block, and sends the proof back
+    #[test]
+    fn proof_completes_a_block() {
+        let test = TestChain::new();
+        let client = Client {
+            chain: test.chain.clone(),
+            config: Config {
+                url: "http://localhost:1".parse().unwrap(),
+                token: "secret".to_owned(),
+                vote: true,
+            },
+            http: ureq::Agent::new(),
+            pushed: Mutex::new(PushedBlocks::default()),
+            refresh: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        let wallet = test.new_wallet("wallet", 1);
+        let mut builder = BlockBuilder::new(test.chain.clone(), wallet);
+        let work = client.get_work(&mut builder).unwrap();
+        assert_eq!(work["votes"][0]["vote"], "abstain");
+        let block_hash = work["block_hash"].as_str().unwrap().to_owned();
+        let hash = HeaderHash(const_hex::decode_to_array(&block_hash).unwrap());
+        let header = client.pushed.lock().get(hash).unwrap().header.clone();
+        let AuxProof(aux_proof) = test
+            .scruple
+            .prove(test.chain.chain_id(), &[header])
+            .remove(0);
+        let proof = Proof {
+            id: 1,
+            block_hash,
+            aux_proof: const_hex::encode(aux_proof.to_bytes()),
+        };
+        assert_eq!(client.accept_proof(&proof).unwrap(), "new tip");
+        assert_eq!(client.accept_proof(&proof).unwrap(), "already known");
+        assert_eq!(test.tip().unwrap().0, 0);
     }
 }

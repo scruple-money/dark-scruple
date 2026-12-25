@@ -391,7 +391,6 @@ impl Net {
     pub fn new(
         runtime: &tokio::runtime::Handle,
         chain: Chain,
-        magic_bytes_override: Option<peer_message::MagicBytes>,
         bind_addr: SocketAddr,
         add_peers: HashSet<PeerAddress>,
         server_names: HashSet<String>,
@@ -416,10 +415,7 @@ impl Net {
         }
         version.put(&mut rwtxn, &(), &*VERSION)?;
         rwtxn.commit().map_err(RwTxnError::from)?;
-        let magic_bytes = magic_bytes_override.unwrap_or_else(|| {
-            let main_chain = chain.main_chain();
-            peer_message::magic_bytes(main_chain.network(), main_chain.slot())
-        });
+        let magic_bytes = peer_message::magic_bytes(chain.chain_id());
         let dns_resolver = {
             let builder = hickory_resolver::Resolver::builder_tokio()
                 .map_err(Error::BuildDnsResolver)?;

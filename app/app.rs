@@ -11,7 +11,7 @@ use std::{
 use dark_scruple::{
     bundle,
     chain::{self, SubmitTransactionError},
-    mainchain,
+    mainchain::{self, MainChain},
     miner::{self, Miner},
     node::{self, FatalErrorTx, Node},
     pool,
@@ -76,8 +76,6 @@ pub struct Config {
     pub pool: Option<pool::Config>,
     pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
-    pub network_magic_override:
-        Option<dark_scruple::net::peer_message::MagicBytes>,
     pub server_names: HashSet<String>,
     pub wallet_dir: PathBuf,
 }
@@ -140,14 +138,15 @@ impl App {
             config.main_chain.rpc_addr,
             config.main_chain.slot,
         );
+        let main_chain = MainChain::connect(config.main_chain)?;
+        tracing::info!("Scruple network: {}", main_chain.network());
         let rt_guard = runtime.enter();
         let node = Arc::new(Node::new(
             node::Config {
                 add_peers: config.add_peers,
                 bind_addr: config.net_addr,
                 datadir: config.datadir,
-                magic_bytes_override: config.network_magic_override,
-                main_chain: config.main_chain,
+                main_chain,
                 server_names: config.server_names,
             },
             &runtime,

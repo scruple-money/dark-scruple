@@ -7,29 +7,17 @@ use serde::{Deserialize, Serialize};
 use crate::{
     chain::Tip,
     consensus::MAX_BODY_SIZE,
-    types::{Block, BlockHash, Network, Transaction, Version},
+    types::{Block, BlockHash, Hash, Transaction, Version},
 };
 
 pub const MAGIC_BYTES_LEN: usize = 4;
 
 pub type MagicBytes = [u8; MAGIC_BYTES_LEN];
 
-// First 4 bytes are the US-TTY (LSB Right) Baudot–Murray code for "ZSIDE".
-// The least significant bits of the 4th byte encode the network
-// identifier and the drivechain slot.
-pub const fn magic_bytes(network: Network, slot: u8) -> MagicBytes {
-    let network_identifier = match network {
-        Network::Devnet => 0b00,
-        Network::Testnet => 0b01,
-        Network::Mainnet => 0b10,
-    };
-    [
-        0b1000_1101,
-        0b0001_1001,
-        0b_0010_1000,
-        // The last letter leaves 7 bits unused
-        ((slot & 0b111) << 2) | network_identifier,
-    ]
+/// Peers of different chains must not talk to each other
+pub fn magic_bytes(chain_id: &Hash) -> MagicBytes {
+    let [a, b, c, d, ..] = *chain_id;
+    [a, b, c, d]
 }
 
 /// Sent regularly, and whenever the tip changes

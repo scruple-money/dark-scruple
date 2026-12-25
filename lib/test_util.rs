@@ -1,14 +1,20 @@
-//! A chain without proof of work or a scruple node, for tests
+//! A fake scruple node, and a chain that can do without proof of work, for tests
 
-use std::{
-    collections::HashMap,
-    io::{Read as _, Write as _},
-    net::{SocketAddr, TcpListener, TcpStream},
-    sync::Arc,
-};
+use std::{collections::HashMap, sync::Arc};
 
 use parking_lot::Mutex;
-use scruple::types::{BlockHeader, Transaction as ScrupleTransaction};
+use scruple::{
+    crypto::parse_address,
+    mergemine::{
+        self, MergeMineCommitment, aux_leaf, aux_root, commitment_address,
+    },
+    params::{Network, NetworkParams},
+    pow::{RandomXEngine, genesis_randomx_seed, hash_meets_target},
+    types::{
+        Block as ScrupleBlock, BlockHeader, Output,
+        Transaction as ScrupleTransaction,
+    },
+};
 use serde_json::{Value, json};
 use temp_dir::TempDir;
 
@@ -17,15 +23,15 @@ use crate::{
     mainchain::{self, MainChain},
     state::{self, InvalidBlock},
     types::{
-        Amount, AuxProof, Block, BlockHash, Body, Coinbase, Deposit, Header,
-        MainBlock, MainBlockHash, MainRef, Network, Payout, Transaction,
-        orchard,
+        Amount, AuxProof, Block, BlockHash, Body, Coinbase, Deposit, Hash,
+        Header, MainBlockHash, MainRef, Payout, Transaction, orchard,
     },
     wallet::Wallet,
 };
 
 pub struct TestChain {
     pub chain: Chain,
+    pub scruple: FakeScruple,
     dir: TempDir,
 }
 
@@ -36,105 +42,263 @@ pub struct MainEvents {
     pub payouts: Vec<Payout>,
 }
 
-/// Scruple blocks by hash, as `drivechain_block` returns them
-type MockBlocks = HashMap<String, Value>;
-
-/// Answers requests for scruple blocks. All of them are active.
-pub struct MockScruple {
-    addr: SocketAddr,
-    blocks: Arc<Mutex<MockBlocks>>,
+impl MainEvents {
+    /// As scruple reports them for a slot
+    fn to_json(&self, slot: u8) -> Vec<Value> {
+        let deposits = self.deposits.iter().map(|deposit| {
+            json!({
+                "kind": "deposit",
+                "slot": slot,
+                "dest": const_hex::encode(deposit.address.0),
+                "amount": deposit.value.to_grains(),
+            })
+        });
+        let payouts = self.payouts.iter().map(|payout| {
+            json!({
+                "kind": "paid",
+                "slot": slot,
+                "receivers": [{
+                    "receiver": payout.receiver.to_string(),
+                    "amount": payout.value.to_grains(),
+                }],
+            })
+        });
+        deposits.chain(payouts).collect()
+    }
 }
 
-impl MockScruple {
-    pub fn new() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = listener.local_addr().unwrap();
-        let blocks = Arc::new(Mutex::new(HashMap::new()));
-        let _handle = std::thread::spawn({
-            let blocks = blocks.clone();
-            move || {
-                for stream in listener.incoming() {
-                    Self::respond(stream.unwrap(), &blocks.lock());
-                }
-            }
-        });
-        Self { addr, blocks }
-    }
+struct FakeBlocks {
+    /// By hash, as `drivechain_block` returns them. Includes abandoned blocks.
+    blocks: HashMap<MainBlockHash, Value>,
+    /// By height
+    active: Vec<MainBlockHash>,
+}
 
-    fn respond(mut stream: TcpStream, blocks: &MockBlocks) {
-        let mut request = Vec::new();
-        let request: Value = loop {
-            let mut buf = [0; 4096];
-            let len = stream.read(&mut buf).unwrap();
-            assert_ne!(len, 0);
-            request.extend_from_slice(&buf[..len]);
-            let request = String::from_utf8_lossy(&request);
-            if let Some((_, body)) = request.split_once("\r\n\r\n")
-                && let Ok(request) = serde_json::from_str(body)
-            {
-                break request;
-            }
-        };
-        let params = &request["params"];
-        let result = match request["method"].as_str().unwrap() {
-            "drivechain_block" => {
-                blocks.get(params["hash"].as_str().unwrap()).cloned()
-            }
-            "get_headers" => {
-                let height = params["from_height"].as_u64().unwrap();
-                let headers: Vec<_> = blocks
-                    .values()
-                    .filter(|block| block["height"] == height)
-                    .collect();
-                Some(json!({ "headers": headers }))
-            }
-            method => panic!("unexpected request: {method}"),
-        };
-        let response = match result {
-            Some(result) => json!({ "ok": true, "result": result }),
-            None => json!({ "ok": false, "error": "block not found" }),
+impl FakeBlocks {
+    fn tip(&self) -> MainRef {
+        MainRef {
+            height: self.active.len() as u64 - 1,
+            hash: *self.active.last().unwrap(),
         }
-        .to_string();
-        write!(
-            stream,
-            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{response}",
-            response.len(),
-        )
-        .unwrap();
     }
 
-    /// Add a block after `parent`, with the specified drivechain events.
-    /// Its timestamp is its height.
-    pub fn add_block(&self, parent: MainRef, events: Vec<Value>) -> MainRef {
-        let height = parent.height + 1;
-        let hash = MainBlockHash(crate::types::hash(&(
-            "mock scruple block",
-            parent,
-            self.blocks.lock().len(),
-        )));
+    fn push(&mut self, hash: MainBlockHash, events: Vec<Value>) -> MainRef {
+        let height = self.active.len() as u64;
+        let prev_hash = self.active.last().copied().unwrap_or_default();
         let block = json!({
             "height": height,
             "hash": hash.to_string(),
-            "prev_hash": parent.hash.to_string(),
+            "prev_hash": prev_hash.to_string(),
             "timestamp": height,
             "events": events,
         });
-        self.blocks.lock().insert(hash.to_string(), block);
-        MainRef { height, hash }
+        self.blocks.insert(hash, block);
+        self.active.push(hash);
+        self.tip()
+    }
+}
+
+/// A scruple node that only exists in memory. Its chain has the deposits and
+/// payouts that a test puts there, and it proves work when asked to.
+#[derive(Clone)]
+pub struct FakeScruple {
+    blocks: Arc<Mutex<FakeBlocks>>,
+    engine: Arc<Mutex<RandomXEngine>>,
+}
+
+impl FakeScruple {
+    const NETWORK: Network = Network::Devnet;
+
+    /// Only has a genesis block, which is `MainRef::default()`
+    pub fn new() -> Self {
+        let mut blocks = FakeBlocks {
+            blocks: HashMap::new(),
+            active: Vec::new(),
+        };
+        blocks.push(MainBlockHash::default(), Vec::new());
+        Self {
+            blocks: Arc::new(Mutex::new(blocks)),
+            engine: Arc::new(Mutex::new(RandomXEngine::new())),
+        }
+    }
+
+    pub fn main_chain(&self, slot: u8) -> MainChain {
+        MainChain::new(self.clone(), slot).unwrap()
+    }
+
+    /// Add a block with the specified drivechain events.
+    /// Its timestamp is its height.
+    pub fn add_block(&self, events: Vec<Value>) -> MainRef {
+        let mut blocks = self.blocks.lock();
+        let hash = MainBlockHash(crate::types::hash(&(
+            "fake scruple block",
+            blocks.blocks.len() as u64,
+        )));
+        blocks.push(hash, events)
+    }
+
+    /// Add a block with events of a single slot
+    pub fn add_events(&self, slot: u8, events: &MainEvents) -> MainRef {
+        self.add_block(events.to_json(slot))
+    }
+
+    /// Abandon all blocks after the specified height
+    pub fn rewind(&self, height: u64) {
+        self.blocks.lock().active.truncate(height as usize + 1);
+    }
+
+    /// The seed of every block, since tests do not get beyond the first epoch
+    fn seed() -> Hash {
+        genesis_randomx_seed(&NetworkParams::for_network(Self::NETWORK))
+    }
+
+    /// Create a single proof of work that commits to all of the headers.
+    /// Returns the proof for each of them.
+    pub fn prove(&self, chain_id: &Hash, headers: &[Header]) -> Vec<AuxProof> {
+        const HEIGHT: u64 = 1;
+        let miner_pk = [7; 83];
+        let leaves: Vec<_> = headers
+            .iter()
+            .map(|header| aux_leaf(chain_id, &header.hash().0))
+            .collect();
+        let address = commitment_address(&miner_pk, &aux_root(&leaves));
+        let transactions =
+            vec![ScrupleTransaction::new_coinbase_to(HEIGHT, 2, address, 1)];
+        let mut block = scruple_block(MainBlockHash::default(), transactions);
+        let mut engine = self.engine.lock();
+        loop {
+            let hash = engine.hash_header(Self::seed(), &block.header).unwrap();
+            if headers
+                .iter()
+                .all(|header| hash_meets_target(&hash, header.bits).unwrap())
+            {
+                break;
+            }
+            block.header.nonce += 1;
+        }
+        (0..leaves.len())
+            .map(|idx| {
+                AuxProof(mergemine::AuxProof::build(
+                    &block, HEIGHT, miner_pk, &leaves, idx,
+                ))
+            })
+            .collect()
+    }
+
+    fn block_template(&self, params: &Value) -> Value {
+        let tip = self.blocks.lock().tip();
+        let height = tip.height + 1;
+        let (version, hash) =
+            parse_address(params["address"].as_str().unwrap()).unwrap();
+        let reward = Output::new(version, hash, scruple::params::BLOCK_REWARD);
+        let merge_mine = &params["merge_mine"];
+        let commitment = MergeMineCommitment {
+            miner_pk: const_hex::decode_to_array(
+                merge_mine["miner_pk"].as_str().unwrap(),
+            )
+            .unwrap(),
+            aux_root: const_hex::decode_to_array(
+                merge_mine["aux_root"].as_str().unwrap(),
+            )
+            .unwrap(),
+            amount: merge_mine["amount"].as_u64(),
+        };
+        let mut coinbase =
+            ScrupleTransaction::new_coinbase_to(height, version, hash, 0);
+        coinbase.outputs = commitment.coinbase_outputs(&reward);
+        let block = scruple_block(tip.hash, vec![coinbase]);
+        json!({
+            "block_hex": const_hex::encode(block.to_bytes()),
+            "height": height,
+            "seed_hash": const_hex::encode(Self::seed()),
+        })
+    }
+
+    fn try_call(&self, method: &str, params: &Value) -> Result<Value, String> {
+        let block_hash = |hash: &Value| {
+            MainBlockHash(
+                const_hex::decode_to_array(hash.as_str().unwrap()).unwrap(),
+            )
+        };
+        let result = match method {
+            "info" => json!({ "network": Self::NETWORK }),
+            "get_headers" => {
+                let blocks = self.blocks.lock();
+                let height = params["from_height"]
+                    .as_u64()
+                    .unwrap_or(blocks.tip().height);
+                let headers: Vec<_> = blocks
+                    .active
+                    .get(height as usize)
+                    .map(|hash| &blocks.blocks[hash])
+                    .into_iter()
+                    .collect();
+                json!({ "headers": headers })
+            }
+            "drivechain_block" => {
+                let blocks = self.blocks.lock();
+                let hash = block_hash(&params["hash"]);
+                if !blocks.active.contains(&hash) {
+                    return Err(format!("{hash} is not in the active chain"));
+                }
+                blocks.blocks[&hash].clone()
+            }
+            "drivechain_info" => json!({ "slots": [], "owed": [] }),
+            "get_block_template" => self.block_template(params),
+            "submit_block" => {
+                let block =
+                    const_hex::decode(params["block_hex"].as_str().unwrap())
+                        .unwrap();
+                let block = ScrupleBlock::from_bytes(&block).unwrap();
+                let mut blocks = self.blocks.lock();
+                if block.header.prev_hash != blocks.tip().hash.0 {
+                    return Err("not on top of the tip".to_owned());
+                }
+                blocks.push(block.header.block_hash().into(), Vec::new());
+                json!({})
+            }
+            method => panic!("unexpected request: {method}"),
+        };
+        Ok(result)
+    }
+}
+
+impl mainchain::Rpc for FakeScruple {
+    fn call(
+        &self,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, mainchain::Error> {
+        self.try_call(method, &params)
+            .map_err(|err| mainchain::Error::Rpc { method, err })
+    }
+}
+
+/// Its target is very easy
+fn scruple_block(
+    prev_hash: MainBlockHash,
+    transactions: Vec<ScrupleTransaction>,
+) -> ScrupleBlock {
+    ScrupleBlock {
+        header: BlockHeader {
+            version: 1,
+            prev_hash: prev_hash.0,
+            merkle_root: ScrupleBlock::compute_merkle_root(&transactions),
+            timestamp: 0,
+            target_bits: 0x207f_ffff,
+            nonce: 0,
+        },
+        transactions,
     }
 }
 
 impl TestChain {
-    /// Without a scruple node
     pub fn new() -> Self {
-        Self::with_scruple_addr("127.0.0.1:1".to_owned())
+        Self::with_scruple(&FakeScruple::new())
     }
 
-    pub fn with_scruple(scruple: &MockScruple) -> Self {
-        Self::with_scruple_addr(scruple.addr.to_string())
-    }
-
-    fn with_scruple_addr(rpc_addr: String) -> Self {
+    /// Pegged to slot 0
+    pub fn with_scruple(scruple: &FakeScruple) -> Self {
         let dir = TempDir::new().unwrap();
         let env = {
             let mut options =
@@ -144,16 +308,12 @@ impl TestChain {
             std::fs::create_dir(&path).unwrap();
             unsafe { sneed::Env::open(&options, &path) }.unwrap()
         };
-        std::fs::create_dir(dir.child("scruple")).unwrap();
-        std::fs::write(dir.child("scruple").join(".cookie"), "cookie").unwrap();
-        let main_chain = MainChain::new(mainchain::Config {
-            rpc_addr,
-            data_dir: dir.child("scruple"),
-            network: Network::Devnet,
-            slot: 0,
-        });
-        let chain = Chain::new(env, main_chain).unwrap();
-        Self { chain, dir }
+        let chain = Chain::new(env, scruple.main_chain(0)).unwrap();
+        Self {
+            chain,
+            scruple: scruple.clone(),
+            dir,
+        }
     }
 
     /// Create a wallet with the specified seed
@@ -189,18 +349,20 @@ impl TestChain {
         let state = self.chain.state();
         let tip = self.tip();
         let height = tip.map_or(0, |(height, _)| height + 1);
-        let main_hash = |height: u64| {
-            MainBlockHash(crate::types::hash(&("test main block", height)))
-        };
-        let main_height = u64::from(height) + 1;
-        let main_block = MainBlock {
-            height: main_height,
-            prev_hash: main_hash(main_height - 1),
-            timestamp: main_height,
-            deposits: events.deposits,
-            payouts: events.payouts,
-        };
-        let main_blocks = [(main_hash(main_height), main_block)];
+        // Scruple has to abandon the blocks that a disconnected tip refers to
+        let parent_ref = tip.map_or(MainRef::default(), |(_, hash)| {
+            let rotxn = self.chain.env().read_txn().unwrap();
+            self.chain
+                .archive()
+                .get_header(&rotxn, hash)
+                .unwrap()
+                .main_ref
+        });
+        self.scruple.rewind(parent_ref.height);
+        let main_chain = self.chain.main_chain();
+        let main_ref = self.scruple.add_events(main_chain.slot(), &events);
+        let main_block = main_chain.main_block(main_ref.hash).unwrap();
+        let main_blocks = [(main_ref.hash, main_block)];
         let body = Body {
             coinbase,
             transactions,
@@ -221,11 +383,8 @@ impl TestChain {
         let header = Header {
             height,
             prev_side_hash: tip.map(|(_, hash)| hash),
-            main_ref: MainRef {
-                height: main_height,
-                hash: main_hash(main_height),
-            },
-            time: main_height,
+            main_ref,
+            time: main_ref.height,
             bits: 0x207f_ffff,
             merkle_root: body.compute_merkle_root(),
             orchard_root,
