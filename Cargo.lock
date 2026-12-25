@@ -991,7 +991,7 @@ checksum = "f27ae1dd37df86211c42e150270f82743308803d90a6f6e6651cd730d5e1732f"
 
 [[package]]
 name = "dark_scruple"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "bincode",
@@ -1005,7 +1005,6 @@ dependencies = [
  "fallible-iterator",
  "frost-rerandomized",
  "futures",
- "hashlink",
  "heed",
  "hickory-resolver",
  "incrementalmerkletree",
@@ -1040,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "borsh",
@@ -1078,7 +1077,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_cli"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1099,7 +1098,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_app_rpc_api"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "const-hex",
@@ -1114,7 +1113,7 @@ dependencies = [
 
 [[package]]
 name = "dark_scruple_types"
-version = "0.24.0"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "bech32",
@@ -2283,16 +2282,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ed5909b6e89a2db4456e54cd5f673791d7eca6732202bbf2a9cc504fe2f9b84a"
 dependencies = [
  "foldhash 0.2.0",
-]
-
-[[package]]
-name = "hashlink"
-version = "0.12.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8fe4badf6aa94b0c8888a01da97c6c5b5757556ca683880f3bc77ff3ca3d2aae"
-dependencies = [
- "hashbrown 0.17.1",
- "serde",
 ]
 
 [[package]]

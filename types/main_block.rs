@@ -250,9 +250,8 @@ impl Deposit {
     }
 }
 
-/// An output of a drivechain treasury transaction. The treasury also pays
-/// other slots, bonds, and itself; only payouts that match a pending
-/// withdrawal matter here.
+/// What the slot of this chain paid to the receiver of a peg-out. Bonds and the
+/// payouts of other slots are not included.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct Payout {
     pub receiver: ScrupleAddress,

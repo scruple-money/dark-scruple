@@ -74,10 +74,10 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.24.0 added transaction programs.
+/// 0.25.0 only counts the payouts of its own slot.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 24,
+    minor: 25,
     patch: 0,
 };
 

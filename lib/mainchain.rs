@@ -2,15 +2,12 @@
 //!
 //! Every function here blocks, and must not be called from async code.
 
-use std::{num::NonZeroUsize, path::PathBuf, sync::Arc};
+use std::{path::PathBuf, sync::Arc};
 
-use hashlink::LruCache;
-use parking_lot::Mutex;
 use scruple::{
-    drivechain::{TaggedKey, auth_tagged_key, is_refund_spend},
+    drivechain_history::SlotBlock,
     params::NetworkParams,
     pow::{genesis_randomx_seed, randomx_seed_height},
-    types::Block as ScrupleBlock,
 };
 use serde_json::{Value, json};
 use thiserror::Error;
@@ -51,36 +48,25 @@ pub struct Tip {
     pub timestamp: u64,
 }
 
-struct Inner {
-    config: Config,
-    /// Deposits spend outputs of other blocks, which are often the same few
-    blocks: Mutex<LruCache<MainBlockHash, Arc<ScrupleBlock>>>,
-}
-
 #[derive(Clone)]
 #[repr(transparent)]
-pub struct MainChain(Arc<Inner>);
+pub struct MainChain(Arc<Config>);
 
 fn parse_hash(value: &Value) -> Option<Hash> {
     const_hex::decode_to_array(value.as_str()?).ok()
 }
 
 impl MainChain {
-    const BLOCK_CACHE_SIZE: NonZeroUsize = NonZeroUsize::new(64).unwrap();
-
     pub fn new(config: Config) -> Self {
-        Self(Arc::new(Inner {
-            config,
-            blocks: Mutex::new(LruCache::new(Self::BLOCK_CACHE_SIZE.get())),
-        }))
+        Self(Arc::new(config))
     }
 
     pub fn network(&self) -> Network {
-        self.0.config.network
+        self.0.network
     }
 
     pub fn slot(&self) -> u8 {
-        self.0.config.slot
+        self.0.slot
     }
 
     pub fn call(
@@ -91,7 +77,7 @@ impl MainChain {
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
         let Config {
             rpc_addr, data_dir, ..
-        } = &self.0.config;
+        } = &*self.0;
         // The cookie changes whenever the scruple node restarts
         let cookie =
             scruple::rpc::read_rpc_cookie(data_dir).map_err(Error::Cookie)?;
@@ -160,107 +146,37 @@ impl MainChain {
         }
     }
 
-    fn block_with_height(
-        &self,
-        hash: MainBlockHash,
-    ) -> Result<(u64, Arc<ScrupleBlock>), Error> {
-        const METHOD: &str = "get_block";
-        const UNEXPECTED: Error = Error::UnexpectedResponse { method: METHOD };
-        let resp = self.call(METHOD, json!({ "hash": hash.to_string() }))?;
-        let height = resp["height"].as_u64().ok_or(UNEXPECTED)?;
-        let raw = resp["raw_hex"]
-            .as_str()
-            .and_then(|raw| const_hex::decode(raw).ok())
-            .ok_or(UNEXPECTED)?;
-        let block = ScrupleBlock::from_bytes(&raw).map_err(|_| UNEXPECTED)?;
-        let block = Arc::new(block);
-        self.0.blocks.lock().insert(hash, block.clone());
-        Ok((height, block))
-    }
-
-    fn block(&self, hash: MainBlockHash) -> Result<Arc<ScrupleBlock>, Error> {
-        let cached = self.0.blocks.lock().get(&hash).cloned();
-        match cached {
-            Some(block) => Ok(block),
-            None => Ok(self.block_with_height(hash)?.1),
-        }
-    }
-
     /// Read everything that matters to this chain from a scruple block.
     /// The block must be in the scruple node's active chain.
+    ///
+    /// This comes from scruple's own drivechain history. The treasury
+    /// transaction pays the withdrawals of every slot without saying which is
+    /// whose, and also bonds, so its outputs alone cannot tell the ones of this
+    /// chain apart from identical ones.
     pub fn main_block(&self, hash: MainBlockHash) -> Result<MainBlock, Error> {
-        const UNEXPECTED: Error = Error::UnexpectedResponse {
-            method: "get_block",
-        };
-        let (height, block) = self.block_with_height(hash)?;
-        let mut deposits = Vec::new();
-        let mut payouts = Vec::new();
-        for tx in block.transactions.iter().skip(1) {
-            let mut spends_state = false;
-            for auth in &tx.auth {
-                let Some(output) = auth_tagged_key(auth) else {
-                    continue;
-                };
-                // A refund takes a tagged output back, so that it never
-                // reached the treasury
-                if is_refund_spend(auth) {
-                    continue;
-                }
-                match output.keys() {
-                    [TaggedKey::Deposit { slot, dest }]
-                        if *slot == self.slot() =>
-                    {
-                        for outpoint in &tx.inputs {
-                            let spent_block = self
-                                .active_hash(outpoint.height)?
-                                .ok_or(Error::NotActive(hash))?;
-                            let spent_block = self.block(spent_block)?;
-                            let spent = spent_block
-                                .transactions
-                                .get(outpoint.tx_index as usize)
-                                .and_then(|tx| {
-                                    tx.outputs.get(outpoint.out_index as usize)
-                                })
-                                .ok_or(UNEXPECTED)?;
-                            if spent.addr_hash == output.address() {
-                                deposits.push(Deposit {
-                                    address: DepositAddress(*dest),
-                                    value: Amount::from_grains(spent.amount),
-                                });
-                            }
-                        }
-                    }
-                    [TaggedKey::State { .. }] => spends_state = true,
-                    _ => (),
-                }
-            }
-            // The key that spends the treasury is public, so anyone can create
-            // a transaction that looks like the treasury's, in the same block.
-            // It must not hide the payouts of the real one. Its own outputs do
-            // no harm, since they really pay the receivers. Count them once,
-            // no matter how many such outputs the transaction spends.
-            if spends_state {
-                payouts.extend(tx.outputs.iter().map(|output| Payout {
-                    receiver: ScrupleAddress {
-                        version: output.addr_version,
-                        hash: output.addr_hash,
-                    },
-                    value: Amount::from_grains(output.amount),
-                }));
-            }
-        }
-        // The spent outputs were looked up by height, so the result is only
-        // correct if the block was active all along. It would otherwise be
-        // stored, and break consensus with other nodes.
-        if !self.is_active(MainRef { height, hash })? {
-            return Err(Error::NotActive(hash));
-        }
+        const METHOD: &str = "drivechain_block";
+        let resp = self.call(METHOD, json!({ "hash": hash.to_string() }))?;
+        let block = SlotBlock::from_json(&resp, self.slot())
+            .filter(|block| block.hash == hash.0)
+            .ok_or(Error::UnexpectedResponse { method: METHOD })?;
+        let deposits =
+            block.deposits.into_iter().map(|(dest, value)| Deposit {
+                address: DepositAddress(dest),
+                value: Amount::from_grains(value),
+            });
+        let payouts = block.payouts.into_iter().map(|output| Payout {
+            receiver: ScrupleAddress {
+                version: output.addr_version,
+                hash: output.addr_hash,
+            },
+            value: Amount::from_grains(output.amount),
+        });
         Ok(MainBlock {
-            height,
-            prev_hash: block.header.prev_hash.into(),
-            timestamp: block.header.timestamp,
-            deposits,
-            payouts,
+            height: block.height,
+            prev_hash: block.prev_hash.into(),
+            timestamp: block.timestamp,
+            deposits: deposits.collect(),
+            payouts: payouts.collect(),
         })
     }
 
@@ -270,7 +186,7 @@ impl MainChain {
     }
 
     /// The scruple address that deposits to `address`.
-    /// `refund_key` can take the deposit back until it is swept.
+    /// `refund_key` can take the deposit back until scruple includes it.
     pub fn deposit_output(
         &self,
         address: DepositAddress,
@@ -293,61 +209,65 @@ impl MainChain {
 
 #[cfg(test)]
 mod tests {
-    use scruple::{
-        crypto::sign_message,
-        drivechain::{TaggedKey, treasury_key},
-        types::{OutPoint, Output, Transaction, TxAuth},
-    };
-
     use super::*;
     use crate::test_util::{MockScruple, TestChain};
 
-    /// A transaction that spends `1-of-2 {K, DC_S}` outputs, as the treasury
-    /// transaction does
-    fn state_tx(states: &[u8], receiver: u8, amount: u64) -> Transaction {
-        let (treasury_pk, treasury_sk) = treasury_key();
-        let auth = states.iter().map(|state| {
-            let state = TaggedKey::State {
-                state_hash: [*state; 32],
-            };
-            let mut pubkeys = vec![*treasury_pk, state.to_key()];
-            pubkeys.sort();
-            let signer = pubkeys.iter().position(|key| key == treasury_pk);
-            let sig = sign_message(treasury_sk, &[0; 32]).unwrap();
-            TxAuth::multisig(1, pubkeys, vec![(signer.unwrap() as u8, sig)])
-        });
-        Transaction {
-            coinbase_height: None,
-            inputs: vec![OutPoint {
-                height: 0,
-                tx_index: 0,
-                out_index: 0,
-            }],
-            outputs: vec![Output::new(1, [receiver; 32], amount)],
-            auth: auth.collect(),
-        }
-    }
-
-    /// Anyone can create a transaction that looks like the treasury's. If it
-    /// hid the payouts of the real one, then the withdrawals would stay
-    /// pending, and be paid again.
+    /// If the payout of another slot, or a bond, counted as one of this chain,
+    /// then an identical withdrawal here would never be paid.
     #[test]
-    fn fake_treasury_tx_does_not_hide_payouts() {
+    fn only_events_of_this_slot_count() {
         let scruple = MockScruple::new();
+        // Pegged to slot 0
         let test = TestChain::with_scruple(&scruple);
-        let real = state_tx(&[1], 5, 50_000);
-        let fake = state_tx(&[2, 3], 6, 7_000);
-        let main_ref = scruple.add_block(MainRef::default(), vec![real, fake]);
+        let receiver = ScrupleAddress {
+            version: 1,
+            hash: [5; 32],
+        };
+        let address = receiver.format_for_network(Network::Devnet.into());
+        let paid = |slot: u8, value: u64| {
+            json!({
+                "kind": "paid",
+                "slot": slot,
+                "receivers": [{ "receiver": address, "amount": value }],
+                "bond": { "receiver": address, "amount": 100_000 },
+            })
+        };
+        let deposit = |slot: u8, value: u64| {
+            json!({
+                "kind": "deposit",
+                "slot": slot,
+                "dest": const_hex::encode([slot; 32]),
+                "amount": value,
+            })
+        };
+        let main_ref = scruple.add_block(
+            MainRef::default(),
+            vec![
+                paid(3, 50_000),
+                paid(0, 7_000),
+                deposit(3, 1),
+                deposit(0, 2),
+            ],
+        );
         let main_block =
             test.chain.main_chain().main_block(main_ref.hash).unwrap();
-        let payout = |receiver, value| Payout {
-            receiver: ScrupleAddress {
-                version: 1,
-                hash: [receiver; 32],
-            },
-            value: Amount::from_grains(value),
-        };
-        // The outputs of the fake one are real payments, but only once each
-        assert_eq!(main_block.payouts, [payout(5, 50_000), payout(6, 7_000)]);
+        assert_eq!(
+            main_block.payouts,
+            [Payout {
+                receiver,
+                value: Amount::from_grains(7_000),
+            }]
+        );
+        assert_eq!(
+            main_block.deposits,
+            [Deposit {
+                address: DepositAddress([0; 32]),
+                value: Amount::from_grains(2),
+            }]
+        );
+        assert_eq!((main_block.height, main_block.timestamp), (1, 1));
+
+        let unknown = MainBlockHash([9; 32]);
+        assert!(test.chain.main_chain().main_block(unknown).is_err());
     }
 }

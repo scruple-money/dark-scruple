@@ -8,9 +8,7 @@ use std::{
 };
 
 use parking_lot::Mutex;
-use scruple::types::{
-    Block as ScrupleBlock, BlockHeader, Transaction as ScrupleTransaction,
-};
+use scruple::types::{BlockHeader, Transaction as ScrupleTransaction};
 use serde_json::{Value, json};
 use temp_dir::TempDir;
 
@@ -38,11 +36,13 @@ pub struct MainEvents {
     pub payouts: Vec<Payout>,
 }
 
+/// Scruple blocks by hash, as `drivechain_block` returns them
+type MockBlocks = HashMap<String, Value>;
+
 /// Answers requests for scruple blocks. All of them are active.
 pub struct MockScruple {
     addr: SocketAddr,
-    /// Blocks and their heights, by hash
-    blocks: Arc<Mutex<HashMap<String, (u64, ScrupleBlock)>>>,
+    blocks: Arc<Mutex<MockBlocks>>,
 }
 
 impl MockScruple {
@@ -61,10 +61,7 @@ impl MockScruple {
         Self { addr, blocks }
     }
 
-    fn respond(
-        mut stream: TcpStream,
-        blocks: &HashMap<String, (u64, ScrupleBlock)>,
-    ) {
+    fn respond(mut stream: TcpStream, blocks: &MockBlocks) {
         let mut request = Vec::new();
         let request: Value = loop {
             let mut buf = [0; 4096];
@@ -80,20 +77,14 @@ impl MockScruple {
         };
         let params = &request["params"];
         let result = match request["method"].as_str().unwrap() {
-            "get_block" => blocks.get(params["hash"].as_str().unwrap()).map(
-                |(height, block)| {
-                    json!({
-                        "height": height,
-                        "raw_hex": const_hex::encode(block.to_bytes()),
-                    })
-                },
-            ),
+            "drivechain_block" => {
+                blocks.get(params["hash"].as_str().unwrap()).cloned()
+            }
             "get_headers" => {
                 let height = params["from_height"].as_u64().unwrap();
                 let headers: Vec<_> = blocks
-                    .iter()
-                    .filter(|(_, (block_height, _))| *block_height == height)
-                    .map(|(hash, _)| json!({ "height": height, "hash": hash }))
+                    .values()
+                    .filter(|block| block["height"] == height)
                     .collect();
                 Some(json!({ "headers": headers }))
             }
@@ -112,37 +103,24 @@ impl MockScruple {
         .unwrap();
     }
 
-    /// Add a block after `parent`. Its timestamp is its height.
-    pub fn add_block(
-        &self,
-        parent: MainRef,
-        transactions: Vec<ScrupleTransaction>,
-    ) -> MainRef {
+    /// Add a block after `parent`, with the specified drivechain events.
+    /// Its timestamp is its height.
+    pub fn add_block(&self, parent: MainRef, events: Vec<Value>) -> MainRef {
         let height = parent.height + 1;
-        let mut block_transactions =
-            vec![ScrupleTransaction::new_coinbase(height, [1; 32], 1)];
-        block_transactions.extend(transactions);
-        let block = ScrupleBlock {
-            header: BlockHeader {
-                version: 1,
-                prev_hash: parent.hash.0,
-                merkle_root: ScrupleBlock::compute_merkle_root(
-                    &block_transactions,
-                ),
-                timestamp: height,
-                target_bits: 0,
-                nonce: 0,
-            },
-            transactions: block_transactions,
-        };
-        let hash = block.header.block_hash();
-        self.blocks
-            .lock()
-            .insert(const_hex::encode(hash), (height, block));
-        MainRef {
-            height,
-            hash: hash.into(),
-        }
+        let hash = MainBlockHash(crate::types::hash(&(
+            "mock scruple block",
+            parent,
+            self.blocks.lock().len(),
+        )));
+        let block = json!({
+            "height": height,
+            "hash": hash.to_string(),
+            "prev_hash": parent.hash.to_string(),
+            "timestamp": height,
+            "events": events,
+        });
+        self.blocks.lock().insert(hash.to_string(), block);
+        MainRef { height, hash }
     }
 }
 

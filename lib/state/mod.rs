@@ -462,7 +462,7 @@ impl State {
                     .pending_withdrawals
                     .iter(rwtxn)?
                     .find(|(_, pending)| Ok(is_paid_by(pending, payout)))?;
-                // The treasury also pays others
+                // It may pay a proposal that no withdrawal here asked for
                 if let Some((position, withdrawal)) = settled {
                     self.pending_withdrawals.delete(rwtxn, &position)?;
                     undo.effects.settled.push(withdrawal);
