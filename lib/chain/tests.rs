@@ -1,3 +1,5 @@
+use scruple::params::Network;
+
 use crate::{
     chain::{Chain, Error, RESERVED_BODY_SIZE},
     consensus::MAX_FUTURE_BLOCK_TIME,
@@ -178,13 +180,26 @@ fn unknown_scruple_block_does_not_stall() {
     }
 }
 
-/// The network is not configured anywhere, so a data directory must not be
-/// used with the scruple node of another one, or with another slot
+/// Scruple is only needed the first time, but must not be replaced by a node
+/// that is on another chain
 #[test]
 fn data_belongs_to_a_single_chain() {
     let test = TestChain::new();
     let env = test.chain.env().clone();
-    let open = |slot| Chain::new(env.clone(), test.scruple.main_chain(slot));
-    assert!(open(0).is_ok());
-    assert!(matches!(open(1), Err(Error::WrongChain { .. })));
+    let open = |slot| Chain::new(env.clone(), test.scruple.source(slot));
+    let chain_id = *test.chain.chain_id();
+    assert_eq!(*open(0).unwrap().chain_id(), chain_id);
+    assert!(matches!(open(1), Err(Error::WrongSlot { .. })));
+
+    test.scruple.stop();
+    let chain = open(0).unwrap();
+    assert_eq!(*chain.chain_id(), chain_id);
+    assert!(!chain.get_candidate(0).unwrap_err().is_fatal());
+
+    test.scruple.start(Network::Testnet);
+    assert!(chain.get_candidate(0).unwrap_err().is_fatal());
+    assert!(open(0).is_err_and(|err| err.is_fatal()));
+
+    test.scruple.start(Network::Devnet);
+    assert!(chain.get_candidate(0).is_ok());
 }

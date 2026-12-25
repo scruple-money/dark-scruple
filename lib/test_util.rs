@@ -4,6 +4,7 @@ use std::{collections::HashMap, sync::Arc};
 
 use parking_lot::Mutex;
 use scruple::{
+    chain::genesis_block,
     crypto::parse_address,
     mergemine::{
         self, MergeMineCommitment, aux_leaf, aux_root, commitment_address,
@@ -20,7 +21,7 @@ use temp_dir::TempDir;
 
 use crate::{
     chain::Chain,
-    mainchain::{self, MainChain},
+    mainchain::{self, MainChain, Source},
     state::{self, InvalidBlock},
     types::{
         Amount, AuxProof, Block, BlockHash, Body, Coinbase, Deposit, Hash,
@@ -72,6 +73,10 @@ struct FakeBlocks {
     blocks: HashMap<MainBlockHash, Value>,
     /// By height
     active: Vec<MainBlockHash>,
+    /// `None` while the node is stopped
+    network: Option<Network>,
+    /// Changes with every start
+    cookie: u32,
 }
 
 impl FakeBlocks {
@@ -109,21 +114,46 @@ pub struct FakeScruple {
 impl FakeScruple {
     const NETWORK: Network = Network::Devnet;
 
-    /// Only has a genesis block, which is `MainRef::default()`
+    /// Only has a genesis block
     pub fn new() -> Self {
         let mut blocks = FakeBlocks {
             blocks: HashMap::new(),
             active: Vec::new(),
+            network: Some(Self::NETWORK),
+            cookie: 0,
         };
-        blocks.push(MainBlockHash::default(), Vec::new());
+        blocks.push(Self::genesis(Self::NETWORK), Vec::new());
         Self {
             blocks: Arc::new(Mutex::new(blocks)),
             engine: Arc::new(Mutex::new(RandomXEngine::new())),
         }
     }
 
+    fn genesis(network: Network) -> MainBlockHash {
+        let params = NetworkParams::for_network(network);
+        genesis_block(&params).header.block_hash().into()
+    }
+
+    pub fn source(&self, slot: u8) -> Source {
+        Source {
+            rpc: Box::new(self.clone()),
+            slot,
+        }
+    }
+
     pub fn main_chain(&self, slot: u8) -> MainChain {
-        MainChain::new(self.clone(), slot).unwrap()
+        MainChain::new(self.source(slot), None).unwrap()
+    }
+
+    pub fn stop(&self) {
+        self.blocks.lock().network = None;
+    }
+
+    /// Start again, possibly on another network
+    pub fn start(&self, network: Network) {
+        let mut blocks = self.blocks.lock();
+        blocks.network = Some(network);
+        blocks.cookie += 1;
     }
 
     /// Add a block with the specified drivechain events.
@@ -221,7 +251,11 @@ impl FakeScruple {
             )
         };
         let result = match method {
-            "info" => json!({ "network": Self::NETWORK }),
+            "info" => {
+                let network = self.blocks.lock().network.unwrap();
+                let genesis = Self::genesis(network).to_string();
+                json!({ "genesis_hash": genesis })
+            }
             "get_headers" => {
                 let blocks = self.blocks.lock();
                 let height = params["from_height"]
@@ -264,13 +298,26 @@ impl FakeScruple {
 }
 
 impl mainchain::Rpc for FakeScruple {
+    fn cookie(&self) -> Result<String, mainchain::Error> {
+        Ok(self.blocks.lock().cookie.to_string())
+    }
+
     fn call(
         &self,
+        cookie: &str,
         method: &'static str,
         params: Value,
     ) -> Result<Value, mainchain::Error> {
-        self.try_call(method, &params)
-            .map_err(|err| mainchain::Error::Rpc { method, err })
+        let is_running = {
+            let blocks = self.blocks.lock();
+            blocks.network.is_some() && blocks.cookie.to_string() == cookie
+        };
+        let result = if is_running {
+            self.try_call(method, &params)
+        } else {
+            Err("not available".to_owned())
+        };
+        result.map_err(|err| mainchain::Error::Rpc { method, err })
     }
 }
 
@@ -308,7 +355,7 @@ impl TestChain {
             std::fs::create_dir(&path).unwrap();
             unsafe { sneed::Env::open(&options, &path) }.unwrap()
         };
-        let chain = Chain::new(env, scruple.main_chain(0)).unwrap();
+        let chain = Chain::new(env, scruple.source(0)).unwrap();
         Self {
             chain,
             scruple: scruple.clone(),

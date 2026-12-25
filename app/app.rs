@@ -11,7 +11,7 @@ use std::{
 use dark_scruple::{
     bundle,
     chain::{self, SubmitTransactionError},
-    mainchain::{self, MainChain},
+    mainchain,
     miner::{self, Miner},
     node::{self, FatalErrorTx, Node},
     pool,
@@ -138,15 +138,13 @@ impl App {
             config.main_chain.rpc_addr,
             config.main_chain.slot,
         );
-        let main_chain = MainChain::connect(config.main_chain)?;
-        tracing::info!("Scruple network: {}", main_chain.network());
         let rt_guard = runtime.enter();
         let node = Arc::new(Node::new(
             node::Config {
                 add_peers: config.add_peers,
                 bind_addr: config.net_addr,
                 datadir: config.datadir,
-                main_chain,
+                main_chain: config.main_chain.into(),
                 server_names: config.server_names,
             },
             &runtime,

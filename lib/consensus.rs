@@ -16,7 +16,7 @@ use scruple::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-use crate::types::{AuxProof, Hash, HeaderHash};
+use crate::types::{AuxProof, Hash, HeaderHash, MainBlockHash};
 
 pub const TARGET_BLOCK_TIME_SECS: u64 = 60;
 
@@ -82,11 +82,11 @@ impl std::fmt::Display for Work {
 }
 
 /// Identifies this chain in a merge-mining commitment.
-/// Chains on different scruple networks or slots must not share work.
-/// `network` is the name that the scruple node reports.
-pub fn chain_id(network: &str, slot: u8) -> Hash {
-    const DOMAIN: &str = "dark-scruple-chain-id-v1";
-    let data = borsh::to_vec(&(network, slot))
+/// Chains that are pegged to different scruple chains or slots must not share
+/// work. `genesis` is the hash of scruple's genesis block.
+pub fn chain_id(genesis: MainBlockHash, slot: u8) -> Hash {
+    const DOMAIN: &str = "dark-scruple-chain-id-v2";
+    let data = borsh::to_vec(&(genesis.0, slot))
         .expect("serializing to a vec does not fail");
     blake3::derive_key(DOMAIN, &data)
 }
@@ -166,17 +166,11 @@ mod tests {
     #[test]
     fn chain_ids_are_distinct() {
         let mut ids = std::collections::HashSet::new();
-        for network in ["devnet", "mainnet", "testnet"] {
+        for genesis in [1, 2].map(|byte| MainBlockHash([byte; 32])) {
             for slot in 0..scruple::drivechain::SLOTS as u8 {
-                assert!(ids.insert(chain_id(network, slot)));
+                assert!(ids.insert(chain_id(genesis, slot)));
             }
         }
-        // Changing them would abandon the existing chains
-        let hex = const_hex::encode(chain_id("mainnet", 0));
-        assert_eq!(
-            hex,
-            "64e125f0a5c58dd83a646d9b1309eb9fc55db281ce8901ea0fe79606e8f6cf17"
-        );
     }
 
     #[test]

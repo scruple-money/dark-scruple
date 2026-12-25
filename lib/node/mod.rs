@@ -11,7 +11,7 @@ use sneed::Env;
 
 use crate::{
     chain::{self, Chain, SubmitTransactionError},
-    mainchain::MainChain,
+    mainchain,
     net::{DialKnownPeersHandle, Net},
     types::{
         BlockHash, MainRef, Transaction,
@@ -29,7 +29,7 @@ mod tests;
 pub struct Config {
     pub datadir: PathBuf,
     pub bind_addr: SocketAddr,
-    pub main_chain: MainChain,
+    pub main_chain: mainchain::Source,
     pub add_peers: HashSet<PeerAddress>,
     pub server_names: HashSet<String>,
 }

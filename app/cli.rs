@@ -250,7 +250,8 @@ pub(super) struct Cli {
     #[arg(long)]
     scruple_datadir: Option<PathBuf>,
     /// Socket address of the scruple node's RPC server.
-    /// This chain belongs to whichever network that node is part of.
+    /// This chain belongs to the scruple chain that the node follows the first
+    /// time, when the node has to be available.
     /// Defaults to the port of scruple's mainnet, on localhost.
     #[arg(long)]
     scruple_rpc_addr: Option<SocketAddr>,

@@ -74,10 +74,10 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.25.0 only counts the payouts of its own slot.
+/// 0.26.0 derives the chain ID from scruple's genesis block.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 25,
+    minor: 26,
     patch: 0,
 };
 

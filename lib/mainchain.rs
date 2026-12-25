@@ -4,12 +4,13 @@
 
 use std::{path::PathBuf, sync::Arc};
 
+use parking_lot::Mutex;
 use scruple::{
+    chain::genesis_block,
     drivechain_history::SlotBlock,
     params::{Network, NetworkParams},
     pow::{genesis_randomx_seed, randomx_seed_height},
 };
-use serde::Deserialize as _;
 use serde_json::{Value, json};
 use thiserror::Error;
 
@@ -30,8 +31,29 @@ pub enum Error {
     Rpc { method: &'static str, err: String },
     #[error("scruple node: unexpected response to `{method}`")]
     UnexpectedResponse { method: &'static str },
-    #[error("scruple node: unknown network {0}")]
-    UnknownNetwork(Value),
+    #[error("scruple node: unknown genesis block {0}")]
+    UnknownGenesis(MainBlockHash),
+    #[error(
+        "the scruple node is on another chain (genesis block {actual}) than \
+         this data directory ({expected})"
+    )]
+    WrongGenesis {
+        expected: MainBlockHash,
+        actual: MainBlockHash,
+    },
+}
+
+impl Error {
+    /// Whether this node cannot continue
+    pub fn is_fatal(&self) -> bool {
+        match self {
+            Self::UnknownGenesis(_) | Self::WrongGenesis { .. } => true,
+            Self::NotActive(_)
+            | Self::Cookie(_)
+            | Self::Rpc { .. }
+            | Self::UnexpectedResponse { .. } => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -52,8 +74,16 @@ pub struct Tip {
 
 /// Answers the requests of a [`MainChain`]
 pub trait Rpc: Send + Sync {
-    fn call(&self, method: &'static str, params: Value)
-    -> Result<Value, Error>;
+    /// Credentials for `call`. A node that was restarted, or replaced by
+    /// another one, usually has others.
+    fn cookie(&self) -> Result<String, Error>;
+
+    fn call(
+        &self,
+        cookie: &str,
+        method: &'static str,
+        params: Value,
+    ) -> Result<Value, Error>;
 }
 
 /// The RPC server of a scruple node
@@ -63,31 +93,79 @@ struct NodeRpc {
 }
 
 impl Rpc for NodeRpc {
+    fn cookie(&self) -> Result<String, Error> {
+        scruple::rpc::read_rpc_cookie(&self.data_dir).map_err(Error::Cookie)
+    }
+
     fn call(
         &self,
+        cookie: &str,
         method: &'static str,
         params: Value,
     ) -> Result<Value, Error> {
         const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-        // The cookie changes whenever the scruple node restarts
-        let cookie = scruple::rpc::read_rpc_cookie(&self.data_dir)
-            .map_err(Error::Cookie)?;
         scruple::rpc::call_rpc_with_timeout(
             &self.addr,
             method,
             params,
-            Some(&cookie),
+            Some(cookie),
             Some(TIMEOUT),
         )
         .map_err(|err| Error::Rpc { method, err })
     }
 }
 
+/// A scruple node, before it is known which chain it should follow
+pub struct Source {
+    pub rpc: Box<dyn Rpc>,
+    /// The drivechain slot that this chain is pegged to
+    pub slot: u8,
+}
+
+impl From<Config> for Source {
+    fn from(config: Config) -> Self {
+        let Config {
+            rpc_addr,
+            data_dir,
+            slot,
+        } = config;
+        let rpc = NodeRpc {
+            addr: rpc_addr,
+            data_dir,
+        };
+        Self {
+            rpc: Box::new(rpc),
+            slot,
+        }
+    }
+}
+
+/// Ask a scruple node for the hash of its genesis block
+fn get_genesis(rpc: &dyn Rpc, cookie: &str) -> Result<MainBlockHash, Error> {
+    const METHOD: &str = "info";
+    let info = rpc.call(cookie, METHOD, json!({}))?;
+    parse_hash(&info["genesis_hash"])
+        .map(MainBlockHash)
+        .ok_or(Error::UnexpectedResponse { method: METHOD })
+}
+
+/// The parameters of the scruple chain that starts with a genesis block
+fn find_params(genesis: MainBlockHash) -> Result<NetworkParams, Error> {
+    [Network::Mainnet, Network::Testnet, Network::Devnet]
+        .map(NetworkParams::for_network)
+        .into_iter()
+        .find(|params| genesis_block(params).header.block_hash() == genesis.0)
+        .ok_or(Error::UnknownGenesis(genesis))
+}
+
 struct Inner {
     rpc: Box<dyn Rpc>,
-    /// Of the network that the scruple node reports
+    genesis: MainBlockHash,
+    /// Of the chain that starts with `genesis`
     params: NetworkParams,
     slot: u8,
+    /// Cookie of the scruple node that is known to have our genesis block
+    checked: Mutex<Option<String>>,
 }
 
 #[derive(Clone)]
@@ -99,36 +177,32 @@ fn parse_hash(value: &Value) -> Option<Hash> {
 }
 
 impl MainChain {
-    /// Fails if the scruple node is not available, since everything else
-    /// depends on which chain it follows
-    pub fn connect(config: Config) -> Result<Self, Error> {
-        let Config {
-            rpc_addr,
-            data_dir,
-            slot,
-        } = config;
-        let rpc = NodeRpc {
-            addr: rpc_addr,
-            data_dir,
+    /// Without knowing the genesis block, the scruple node has to be available.
+    /// Otherwise it may become available later.
+    pub fn new(
+        source: Source,
+        genesis: Option<MainBlockHash>,
+    ) -> Result<Self, Error> {
+        let Source { rpc, slot } = source;
+        let genesis = match genesis {
+            Some(genesis) => genesis,
+            None => get_genesis(&*rpc, &rpc.cookie()?)?,
         };
-        Self::new(rpc, slot)
-    }
-
-    pub fn new<R>(rpc: R, slot: u8) -> Result<Self, Error>
-    where
-        R: Rpc + 'static,
-    {
-        let network = rpc.call("info", json!({}))?["network"].take();
-        let network = Network::deserialize(&network)
-            .map_err(|_| Error::UnknownNetwork(network))?;
         Ok(Self(Arc::new(Inner {
-            rpc: Box::new(rpc),
-            params: NetworkParams::for_network(network),
+            rpc,
+            genesis,
+            params: find_params(genesis)?,
             slot,
+            checked: Mutex::new(None),
         })))
     }
 
-    /// Name of the network that the scruple node is part of
+    /// Hash of scruple's genesis block
+    pub fn genesis(&self) -> MainBlockHash {
+        self.0.genesis
+    }
+
+    /// What scruple calls the network that the chain belongs to
     pub fn network(&self) -> &'static str {
         self.0.params.network.as_str()
     }
@@ -137,12 +211,37 @@ impl MainChain {
         self.0.slot
     }
 
+    /// Fails if the scruple node is on another chain
     pub fn call(
         &self,
         method: &'static str,
         params: Value,
     ) -> Result<Value, Error> {
-        self.0.rpc.call(method, params)
+        let Inner {
+            rpc,
+            genesis,
+            checked,
+            ..
+        } = &*self.0;
+        let cookie = rpc.cookie()?;
+        let is_checked = checked.lock().as_ref() == Some(&cookie);
+        if !is_checked {
+            let actual = get_genesis(&**rpc, &cookie)?;
+            if actual != *genesis {
+                return Err(Error::WrongGenesis {
+                    expected: *genesis,
+                    actual,
+                });
+            }
+            *checked.lock() = Some(cookie.clone());
+        }
+        let result = rpc.call(&cookie, method, params);
+        if result.is_err() {
+            // The cookie can be configured to remain the same, so an error may
+            // be the only sign of a restart
+            *checked.lock() = None;
+        }
+        result
     }
 
     pub fn tip(&self) -> Result<Tip, Error> {
@@ -318,38 +417,36 @@ mod tests {
         assert!(main_chain.main_block(unknown).is_err());
     }
 
-    /// The chain is on whichever network the scruple node reports
+    /// The node is only needed to find out about the genesis block. Afterwards,
+    /// it may be unavailable, but it must not be on another chain.
     #[test]
-    fn network_comes_from_scruple() {
-        struct Info(Value);
-
-        impl Rpc for Info {
-            fn call(
-                &self,
-                method: &'static str,
-                _params: Value,
-            ) -> Result<Value, Error> {
-                assert_eq!(method, "info");
-                Ok(self.0.clone())
-            }
-        }
-
-        let address = ScrupleAddress {
-            version: 1,
-            hash: [5; 32],
+    fn genesis_comes_from_scruple() {
+        let scruple = FakeScruple::new();
+        let source = || Source {
+            rpc: Box::new(scruple.clone()),
+            slot: 0,
         };
-        let mut addresses = std::collections::HashSet::new();
-        for network in ["mainnet", "testnet", "devnet"] {
-            let info = Info(json!({ "network": network }));
-            let main_chain = MainChain::new(info, 0).unwrap();
-            assert_eq!(main_chain.network(), network);
-            assert!(addresses.insert(main_chain.format_address(&address)));
+        let genesis = MainChain::new(source(), None).unwrap().genesis();
+
+        scruple.stop();
+        assert!(MainChain::new(source(), None).is_err());
+        let main_chain = MainChain::new(source(), Some(genesis)).unwrap();
+        assert_eq!(main_chain.network(), "devnet");
+        assert!(!main_chain.tip().unwrap_err().is_fatal());
+        scruple.start(Network::Devnet);
+        assert_eq!(main_chain.tip().unwrap().main_ref.height, 0);
+
+        scruple.start(Network::Testnet);
+        for _ in 0..2 {
+            let err = main_chain.tip().unwrap_err();
+            assert!(matches!(err, Error::WrongGenesis { .. }));
+            assert!(err.is_fatal());
         }
-        for info in [json!({ "network": "other" }), json!({}), json!(null)] {
-            assert!(matches!(
-                MainChain::new(Info(info), 0),
-                Err(Error::UnknownNetwork(_))
-            ));
-        }
+
+        let unknown = Some(MainBlockHash([1; 32]));
+        assert!(matches!(
+            MainChain::new(source(), unknown),
+            Err(Error::UnknownGenesis(_))
+        ));
     }
 }

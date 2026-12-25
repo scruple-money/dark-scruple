@@ -37,13 +37,12 @@ struct Network {
     scruple: FakeScruple,
     runtime: tokio::runtime::Runtime,
     fatal_error_tx: FatalErrorTx,
-    _fatal_error_rx:
-        futures::channel::mpsc::UnboundedReceiver<super::TaskError>,
+    fatal_error_rx: futures::channel::mpsc::UnboundedReceiver<super::TaskError>,
 }
 
 impl Network {
     fn new() -> Self {
-        let (fatal_error_tx, _fatal_error_rx) =
+        let (fatal_error_tx, fatal_error_rx) =
             futures::channel::mpsc::unbounded();
         Self {
             scruple: FakeScruple::new(),
@@ -52,7 +51,7 @@ impl Network {
                 .build()
                 .unwrap(),
             fatal_error_tx,
-            _fatal_error_rx,
+            fatal_error_rx,
         }
     }
 
@@ -65,7 +64,7 @@ impl Network {
         let config = Config {
             datadir: dir.child("node"),
             bind_addr: addr,
-            main_chain: self.scruple.main_chain(SLOT),
+            main_chain: self.scruple.source(SLOT),
             add_peers: peer.map(|peer| peer.addr.into()).into_iter().collect(),
             server_names: HashSet::new(),
         };
@@ -268,4 +267,28 @@ fn nodes_agree_from_deposit_to_payout() {
     network.mine(&mut alice);
     agree(&[&alice, &bob, &carol]);
     assert_eq!((carol.balance(), carol.state()), (20_000, (80_000, 0)));
+}
+
+/// The owner of the process exits when a task fails
+#[test]
+fn node_stops_if_scruple_is_on_another_chain() {
+    let mut network = Network::new();
+    let mut node = network.start(1, None);
+    network.mine(&mut node);
+    let tip = node.tip();
+    network.scruple.stop();
+    // Longer than it takes to notice
+    std::thread::sleep(Duration::from_secs(3));
+    assert!(network.fatal_error_rx.try_recv().is_err());
+    network.scruple.start(scruple::params::Network::Testnet);
+    let err = network
+        .runtime
+        .block_on(async {
+            let next = futures::StreamExt::next(&mut network.fatal_error_rx);
+            tokio::time::timeout(Duration::from_secs(30), next).await
+        })
+        .unwrap()
+        .unwrap();
+    assert!(err.err.contains("another chain"), "{err}");
+    assert_eq!(node.tip(), tip);
 }

@@ -44,6 +44,11 @@ pub enum Error {
     Archive(#[from] archive::Error),
     #[error(transparent)]
     Db(#[from] db::Error),
+    #[error(
+        "scruple has to be available when a data directory is used for the \
+         first time"
+    )]
+    FirstRun(#[source] mainchain::Error),
     #[error("block {block_hash} is invalid")]
     InvalidBlock {
         block_hash: BlockHash,
@@ -74,11 +79,15 @@ pub enum Error {
     #[error("block {block_hash} is from the future (time: {time})")]
     TimeInFuture { block_hash: BlockHash, time: u64 },
     #[error(
-        "`{}` belongs to another scruple network or drivechain slot, so this \
-         one needs another data directory",
+        "`{}` belongs to drivechain slot {stored}, so slot {slot} needs \
+         another data directory",
         .db_path.display()
     )]
-    WrongChain { db_path: std::path::PathBuf },
+    WrongSlot {
+        slot: u8,
+        stored: u8,
+        db_path: std::path::PathBuf,
+    },
 }
 
 db::impl_from_db_errors!(Error);
@@ -92,6 +101,7 @@ impl Error {
             | Self::ProofOfWork { .. } => true,
             Self::Archive(_)
             | Self::Db(_)
+            | Self::FirstRun(_)
             | Self::InvalidCandidate(_)
             | Self::MainChain(_)
             | Self::MemPool(_)
@@ -99,22 +109,23 @@ impl Error {
             | Self::RandomXSeed { .. }
             | Self::State(_)
             | Self::TimeInFuture { .. }
-            | Self::WrongChain { .. } => false,
+            | Self::WrongSlot { .. } => false,
         }
     }
 
     /// Whether this node cannot continue
     pub fn is_fatal(&self) -> bool {
         match self {
+            Self::MainChain(err) => err.is_fatal(),
             Self::Archive(_)
             | Self::Db(_)
+            | Self::FirstRun(_)
             | Self::MemPool(_)
             | Self::State(_)
-            | Self::WrongChain { .. } => true,
+            | Self::WrongSlot { .. } => true,
             Self::InvalidBlock { .. }
             | Self::InvalidCandidate(_)
             | Self::KnownInvalid(_)
-            | Self::MainChain(_)
             | Self::MissingParent(_)
             | Self::ProofOfWork { .. }
             | Self::RandomXSeed { .. }
@@ -240,31 +251,58 @@ impl Chain {
 
     const BLOCKS_AFTER_MAX_LEN: usize = 500;
 
+    /// Scruple has to be available the first time. Afterwards, the database
+    /// remembers the chain that it belongs to.
     pub fn new(
         env: Env<heed::WithoutTls>,
-        main_chain: MainChain,
+        source: mainchain::Source,
     ) -> Result<Self, Error> {
-        let chain_id =
-            consensus::chain_id(main_chain.network(), main_chain.slot());
-        {
-            let mut rwtxn = env.write_txn()?;
-            let db: DatabaseUnique<UnitKey, SerdeBincode<Hash>> =
-                DatabaseUnique::create(&env, &mut rwtxn, "chain_id")?;
-            match db.try_get(&rwtxn, &())? {
-                Some(stored) if stored != chain_id => {
-                    return Err(Error::WrongChain {
-                        db_path: env.path().to_path_buf(),
-                    });
-                }
-                Some(_) => (),
-                None => db.put(&mut rwtxn, &(), &chain_id)?,
+        // These check the version of the database
+        let archive = Archive::new(&env)?;
+        let mempool = MemPool::new(&env)?;
+        let state = State::new(&env)?;
+
+        let slot = source.slot;
+        let mut rwtxn = env.write_txn()?;
+        // Hash of scruple's genesis block, and our drivechain slot
+        let peg: DatabaseUnique<UnitKey, SerdeBincode<(MainBlockHash, u8)>> =
+            DatabaseUnique::create(&env, &mut rwtxn, "peg")?;
+        let stored = peg.try_get(&rwtxn, &())?;
+        rwtxn.commit()?;
+        let main_chain = match stored {
+            Some((_, stored)) if stored != slot => {
+                return Err(Error::WrongSlot {
+                    slot,
+                    stored,
+                    db_path: env.path().to_path_buf(),
+                });
             }
-            rwtxn.commit()?;
-        }
+            Some((genesis, _)) => {
+                let main_chain = MainChain::new(source, Some(genesis))?;
+                match main_chain.tip() {
+                    Err(err) if err.is_fatal() => return Err(err.into()),
+                    Err(err) => tracing::warn!(
+                        "starting without scruple: {:#}",
+                        ErrorChain::new(&err),
+                    ),
+                    Ok(_) => (),
+                }
+                main_chain
+            }
+            None => {
+                let main_chain =
+                    MainChain::new(source, None).map_err(Error::FirstRun)?;
+                let mut rwtxn = env.write_txn()?;
+                peg.put(&mut rwtxn, &(), &(main_chain.genesis(), slot))?;
+                rwtxn.commit()?;
+                main_chain
+            }
+        };
+        let chain_id = consensus::chain_id(main_chain.genesis(), slot);
         Ok(Self {
-            archive: Archive::new(&env)?,
-            mempool: MemPool::new(&env)?,
-            state: State::new(&env)?,
+            archive,
+            mempool,
+            state,
             env,
             main_chain,
             pow_verifier: Arc::new(SharedVerifier::new()),
