@@ -2,7 +2,7 @@ use borsh::BorshSerialize;
 use serde::{Deserialize, Serialize};
 
 mod address;
-pub use address::{Bech32mDecodeError, ShieldedAddress};
+pub use address::{Bech32DecodeError, ShieldedAddress};
 mod amount;
 pub use amount::{Amount, GRAINS_PER_COIN, ParseAmountError, TICKER};
 pub mod authorization;

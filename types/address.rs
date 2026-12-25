@@ -14,16 +14,16 @@ pub struct WrongHrpError {
 }
 
 #[derive(Debug, Error)]
-pub enum Bech32mDecodeError {
+pub enum Bech32DecodeError {
     #[error(transparent)]
-    Bech32m(#[from] bech32::DecodeError),
+    Bech32(#[from] bech32::DecodeError),
     #[error("Invalid bytes: `{}`", const_hex::encode(.bytes))]
     InvalidBytes { bytes: [u8; 43] },
     #[error(transparent)]
     WrongHrp(#[from] Box<WrongHrpError>),
     #[error("Wrong decoded byte length. Must decode to 43 bytes of data.")]
     WrongSize,
-    #[error("Wrong Bech32 variant. Only Bech32m is accepted.")]
+    #[error("Wrong Bech32 variant. Only Bech32 is accepted.")]
     WrongVariant,
 }
 
@@ -33,38 +33,38 @@ pub enum Bech32mDecodeError {
 pub struct ShieldedAddress(pub orchard::Address);
 
 impl ShieldedAddress {
-    const BECH32M_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("t-shld");
+    const BECH32_HRP: bech32::Hrp = bech32::Hrp::parse_unchecked("ds");
 
-    /// Encode to Bech32m format
-    pub fn bech32m_encode(&self) -> String {
-        bech32::encode::<bech32::Bech32m>(
-            Self::BECH32M_HRP,
+    /// Encode to Bech32 format
+    pub fn bech32_encode(&self) -> String {
+        bech32::encode::<bech32::Bech32>(
+            Self::BECH32_HRP,
             &self.0.to_raw_address_bytes(),
         )
-        .expect("Bech32m Encoding should not fail")
+        .expect("Bech32 encoding should not fail")
     }
 
-    /// Decode from Bech32m format
-    pub fn bech32m_decode(s: &str) -> Result<Self, Bech32mDecodeError> {
+    /// Decode from Bech32 format
+    pub fn bech32_decode(s: &str) -> Result<Self, Bech32DecodeError> {
         let (hrp, data) = bech32::decode(s)?;
-        if hrp != Self::BECH32M_HRP {
+        if hrp != Self::BECH32_HRP {
             let err = WrongHrpError {
-                expected: Self::BECH32M_HRP,
+                expected: Self::BECH32_HRP,
                 decoded: hrp,
             };
             return Err(Box::new(err).into());
         }
         let Ok(bytes) = <[u8; 43]>::try_from(data) else {
-            return Err(Bech32mDecodeError::WrongSize);
+            return Err(Bech32DecodeError::WrongSize);
         };
         let res = match orchard::Address::from_raw_address_bytes(&bytes)
             .into_option()
         {
             Some(addr) => Self(addr),
-            None => return Err(Bech32mDecodeError::InvalidBytes { bytes }),
+            None => return Err(Bech32DecodeError::InvalidBytes { bytes }),
         };
-        if s != res.bech32m_encode() {
-            return Err(Bech32mDecodeError::WrongVariant);
+        if s != res.bech32_encode() {
+            return Err(Bech32DecodeError::WrongVariant);
         }
         Ok(res)
     }
@@ -72,7 +72,7 @@ impl ShieldedAddress {
 
 impl std::fmt::Display for ShieldedAddress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        self.bech32m_encode().fmt(f)
+        self.bech32_encode().fmt(f)
     }
 }
 
@@ -97,7 +97,7 @@ impl<'de> Deserialize<'de> for ShieldedAddress {
 
         if deserializer.is_human_readable() {
             let s = String::deserialize(deserializer)?;
-            Self::bech32m_decode(&s).map_err(|err| {
+            Self::bech32_decode(&s).map_err(|err| {
                 let err_msg = format!("{:+}", errors::fmt(&err));
                 <D::Error as serde::de::Error>::custom(err_msg)
             })
@@ -117,10 +117,10 @@ impl<'de> Deserialize<'de> for ShieldedAddress {
 }
 
 impl FromStr for ShieldedAddress {
-    type Err = Bech32mDecodeError;
+    type Err = Bech32DecodeError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        Self::bech32m_decode(s)
+        Self::bech32_decode(s)
     }
 }
 
@@ -130,10 +130,48 @@ impl Serialize for ShieldedAddress {
         S: Serializer,
     {
         if serializer.is_human_readable() {
-            Serialize::serialize(&self.bech32m_encode(), serializer)
+            Serialize::serialize(&self.bech32_encode(), serializer)
         } else {
             let bytes: [u8; 43] = self.0.to_raw_address_bytes();
             serde_with::Bytes::serialize_as(&bytes, serializer)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::orchard::keys::{FullViewingKey, Scope, SpendingKey};
+
+    use super::*;
+
+    #[test]
+    fn addresses_are_bech32_with_ds_prefix() {
+        let key = SpendingKey::from_bytes([7; 32]).unwrap();
+        let address = ShieldedAddress(
+            FullViewingKey::from(&key).address_at(0u32, Scope::External),
+        );
+        let encoded = address.to_string();
+        assert!(encoded.starts_with("ds1"), "{encoded}");
+        assert_eq!(encoded.parse::<ShieldedAddress>().unwrap(), address);
+
+        let bytes = address.0.to_raw_address_bytes();
+        let bech32m = bech32::encode::<bech32::Bech32m>(
+            ShieldedAddress::BECH32_HRP,
+            &bytes,
+        )
+        .unwrap();
+        assert!(matches!(
+            bech32m.parse::<ShieldedAddress>(),
+            Err(Bech32DecodeError::WrongVariant)
+        ));
+        let old_prefix = bech32::encode::<bech32::Bech32>(
+            bech32::Hrp::parse_unchecked("t-shld"),
+            &bytes,
+        )
+        .unwrap();
+        assert!(matches!(
+            old_prefix.parse::<ShieldedAddress>(),
+            Err(Bech32DecodeError::WrongHrp(_))
+        ));
     }
 }
