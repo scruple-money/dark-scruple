@@ -5,9 +5,7 @@ use crate::{
     state::{InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
     types::{Amount, Coinbase, Deposit, Payout, Transaction, Withdrawal},
-    wallet::{
-        ANCHOR_DEPTH, DEPOSIT_LOOKAHEAD, Error, NoteOrigin, Payment, Wallet,
-    },
+    wallet::{DEPOSIT_LOOKAHEAD, Error, NoteOrigin, Payment, Wallet},
 };
 
 const RECEIVER: &str =
@@ -93,12 +91,6 @@ fn lifecycle() {
     };
     let initial = test.summary();
 
-    test.try_mine(deposit(&alice, 100_000), Coinbase::default(), Vec::new())
-        .unwrap();
-    test.mine_empty(ANCHOR_DEPTH as usize - 1);
-    sync();
-    assert_eq!(balance(&alice), (100_000, 0));
-    assert_eq!(test.summary().1, Amount::from_grains(100_000));
     let payment = Payment {
         address: bob.get_new_address().unwrap(),
         value: Amount::from_grains(30_000),
@@ -108,9 +100,12 @@ fn lifecycle() {
         alice.create_transaction(&mut rng, Some(payment.clone()), None, fee),
         Err(Error::NotEnoughFunds)
     ));
-    test.mine_empty(1);
+    // A deposit can be spent as soon as a block credits it
+    test.try_mine(deposit(&alice, 100_000), Coinbase::default(), Vec::new())
+        .unwrap();
     sync();
     assert_eq!(balance(&alice), (100_000, 100_000));
+    assert_eq!(test.summary().1, Amount::from_grains(100_000));
 
     // Payment
     let transfer = alice
@@ -155,7 +150,6 @@ fn lifecycle() {
     ));
 
     // Withdrawal
-    test.mine_empty(ANCHOR_DEPTH as usize);
     sync();
     let withdrawal = Withdrawal {
         receiver: RECEIVER.parse().unwrap(),
@@ -195,7 +189,7 @@ fn lifecycle() {
     // Undo everything
     test.disconnect_tip();
     assert_eq!(test.summary(), with_pending);
-    while test.tip().unwrap().0 > ANCHOR_DEPTH {
+    while test.tip().unwrap().0 > 0 {
         test.disconnect_tip();
     }
     assert_eq!(test.summary(), before_transfer);
@@ -226,7 +220,6 @@ fn withdrawals_compete_in_the_mempool() {
         test.try_mine(deposit(&alice, 100_000), Coinbase::default(), vec![])
             .unwrap();
     }
-    test.mine_empty(ANCHOR_DEPTH as usize);
     let sync = || alice.sync(&test.chain).unwrap();
     let grains = Amount::from_grains;
     let submit = |transaction: &Transaction| {
@@ -381,7 +374,6 @@ fn bump_payment() {
     let bob = test.new_wallet("bob", 2);
     test.try_mine(deposit(&alice, 100_000), Coinbase::default(), vec![])
         .unwrap();
-    test.mine_empty(ANCHOR_DEPTH as usize);
     alice.sync(&test.chain).unwrap();
     let payment = Payment {
         address: bob.get_new_address().unwrap(),

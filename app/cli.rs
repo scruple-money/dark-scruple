@@ -234,6 +234,7 @@ pub(super) struct Cli {
     /// Have a scruple mining pool merge-mine this chain, and vote for its
     /// withdrawal bundles. This is the base URL of the pool, for example
     /// `http://pool.example:8334`.
+    /// The pool only mines blocks that pay fees or credit deposits.
     #[arg(long, requires = "pool_token")]
     pool: Option<url::Url>,
     /// Token of this chain's drivechain slot, from the operator of the pool

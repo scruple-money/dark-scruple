@@ -171,6 +171,8 @@ pub struct Candidate {
     pub bits: u32,
     pub transactions: Vec<Transaction>,
     pub fees: Amount,
+    /// Number of deposits that the block credits
+    pub deposits: usize,
 }
 
 /// Scruple blocks with their hashes, oldest first
@@ -919,6 +921,30 @@ impl Chain {
         Ok(inserted)
     }
 
+    /// The withdrawals that scruple should pay next, oldest first, without
+    /// those that it paid already in blocks that the tip does not refer to yet
+    pub fn get_unpaid_bundle(&self) -> Result<Vec<PendingWithdrawal>, Error> {
+        let (tip, tip_ref) = {
+            let rotxn = self.env.read_txn()?;
+            if self.state.get_bundle(&rotxn)?.is_empty() {
+                return Ok(Vec::new());
+            }
+            let Some((_, tip)) = self.state.try_get_tip(&rotxn)? else {
+                return Ok(Vec::new());
+            };
+            (tip, self.archive.get_header(&rotxn, tip)?.main_ref)
+        };
+        let main_tip = self.main_chain.tip()?.main_ref;
+        let main_blocks = self
+            .get_main_blocks(Some(tip_ref), main_tip)?
+            .map_err(|err| Error::InvalidCandidate(Box::new(err)))?;
+        let rotxn = self.env.read_txn()?;
+        if self.state.try_get_tip(&rotxn)?.map(|(_, tip)| tip) != Some(tip) {
+            return Err(state::Error::NotTip(tip.0).into());
+        }
+        Ok(self.state.get_unpaid_bundle(&rotxn, &main_blocks)?)
+    }
+
     /// What a block on top of the tip should contain. The block will refer to
     /// a scruple block that has `confirmations` blocks after it, unless the
     /// tip refers to a later one already.
@@ -984,6 +1010,14 @@ impl Chain {
             }
         }
         drop(rotxn);
+        let deposits = main_blocks
+            .iter()
+            .flat_map(|(hash, block)| {
+                (0u32..).zip(&block.deposits).filter(|(index, deposit)| {
+                    deposit.note(*hash, *index).is_some()
+                })
+            })
+            .count();
         let mut time = unix_time();
         if let Some(median_time) = median_time {
             time = time.max(median_time + 1);
@@ -998,6 +1032,7 @@ impl Chain {
             bits,
             transactions,
             fees,
+            deposits,
         })
     }
 
@@ -1016,6 +1051,7 @@ impl Chain {
             bits,
             transactions: _,
             fees: _,
+            deposits: _,
         } = *candidate;
         let parent_ref = {
             let rotxn = self.env.read_txn()?;

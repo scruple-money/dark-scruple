@@ -35,7 +35,7 @@ use crate::{
         },
         program::{self, Error as ProgramError},
     },
-    wallet::{ANCHOR_DEPTH, Error as WalletError, Payment, Wallet},
+    wallet::{Error as WalletError, Payment, Wallet},
 };
 
 /// Key shares of Alice and Bob
@@ -192,7 +192,6 @@ impl Htlc {
         };
         test.try_mine(deposit, Coinbase::default(), Vec::new())
             .unwrap();
-        test.mine_empty(ANCHOR_DEPTH as usize);
         alice.sync(&test.chain).unwrap();
 
         // Alice and Bob generate the escrow key together
@@ -225,7 +224,7 @@ impl Htlc {
         let preimage = [7; 32];
         let hash: [u8; 32] = Sha256::digest(preimage).into();
         let funded_at = test.tip().unwrap().0 + 1;
-        let timeout = funded_at + ANCHOR_DEPTH + 4;
+        let timeout = funded_at + 4;
         let claim =
             presign(&escrow, &key, note, &bob, program::hashlock(&hash));
         let refund =
@@ -258,7 +257,6 @@ impl Htlc {
         )
         .unwrap();
         assert_eq!(test.tip().unwrap().0, funded_at);
-        test.mine_empty(ANCHOR_DEPTH as usize);
 
         // Now the escrow wallet knows the Merkle path of the escrow note, and
         // completes both transactions, without changing what they signed

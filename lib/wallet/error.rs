@@ -24,10 +24,7 @@ pub enum Error {
         "wallet does not have a seed (set with RPC `set-seed-from-mnemonic`)"
     )]
     NoSeed,
-    #[error(
-        "not enough funds; notes can be spent once {} more blocks were mined",
-        super::ANCHOR_DEPTH
-    )]
+    #[error("not enough funds")]
     NotEnoughFunds,
     #[error("tx {0} is not in the mempool, or does not spend our notes")]
     NotReplaceable(Txid),

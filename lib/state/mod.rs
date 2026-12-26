@@ -292,6 +292,42 @@ impl State {
             })
     }
 
+    /// The withdrawals that remain pending after applying `main_blocks`, with
+    /// their positions in the queue
+    fn get_unpaid_withdrawals(
+        &self,
+        rotxn: &RoTxn,
+        main_blocks: &[(MainBlockHash, MainBlock)],
+    ) -> Result<Vec<(u64, PendingWithdrawal)>, Error> {
+        let mut pending: Vec<(u64, PendingWithdrawal)> =
+            self.pending_withdrawals.iter(rotxn)?.collect()?;
+        for payout in main_blocks.iter().flat_map(|(_, block)| &block.payouts) {
+            if let Some(idx) = pending
+                .iter()
+                .position(|(_, pending)| is_paid_by(pending, payout))
+            {
+                pending.remove(idx);
+            }
+        }
+        Ok(pending)
+    }
+
+    /// Like [`Self::get_bundle`], but without the withdrawals that were paid by
+    /// `main_blocks`, which are scruple blocks that no block refers to yet
+    pub fn get_unpaid_bundle(
+        &self,
+        rotxn: &RoTxn,
+        main_blocks: &[(MainBlockHash, MainBlock)],
+    ) -> Result<Vec<PendingWithdrawal>, Error> {
+        let bundle_end = self.get_bundle_end(rotxn)?;
+        Ok(self
+            .get_unpaid_withdrawals(rotxn, main_blocks)?
+            .into_iter()
+            .take_while(|(position, _)| *position < bundle_end)
+            .map(|(_, withdrawal)| withdrawal)
+            .collect())
+    }
+
     /// The withdrawals in the open bundle, to which a block on top of the tip
     /// can add another one. `None` if it cannot.
     ///
@@ -303,16 +339,7 @@ impl State {
         main_blocks: &[(MainBlockHash, MainBlock)],
     ) -> Result<Option<Vec<PendingWithdrawal>>, Error> {
         let bundle_end = self.get_bundle_end(rotxn)?;
-        let mut pending: Vec<(u64, PendingWithdrawal)> =
-            self.pending_withdrawals.iter(rotxn)?.collect()?;
-        for payout in main_blocks.iter().flat_map(|(_, block)| &block.payouts) {
-            if let Some(idx) = pending
-                .iter()
-                .position(|(_, pending)| is_paid_by(pending, payout))
-            {
-                pending.remove(idx);
-            }
-        }
+        let pending = self.get_unpaid_withdrawals(rotxn, main_blocks)?;
         if pending.iter().any(|(position, _)| *position < bundle_end) {
             return Ok(None);
         }

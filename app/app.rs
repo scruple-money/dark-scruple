@@ -278,18 +278,10 @@ impl App {
         &self,
     ) -> Result<Option<scruple::drivechain::Bundle>, Error> {
         let chain = self.node.chain();
-        let withdrawals = {
-            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
-            chain
-                .state()
-                .get_bundle(&rotxn)
-                .map_err(chain::Error::from)?
-        };
-        if withdrawals.is_empty() {
-            return Ok(None);
-        }
         let main_chain = chain.main_chain();
+        // Must come first, see `BlockBuilder::vote`
         let info = main_chain.drivechain_info()?;
+        let withdrawals = chain.get_unpaid_bundle()?;
         Ok(bundle::to_approve(&withdrawals, &info, main_chain.slot()))
     }
 

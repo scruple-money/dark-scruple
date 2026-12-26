@@ -4,8 +4,10 @@
 //! We push the hash of the block that we want to be mined to the pool, which
 //! commits to it in the coinbase of its scruple blocks. If a share of one of
 //! the pool's miners meets our target, then the pool sends us the proof of
-//! work, which completes our block. The pool never learns what is in a block,
-//! and the fees belong to our wallet.
+//! work, which completes our block. The fees belong to our wallet.
+//!
+//! All that the pool learns about a block is how much it pays in fees and how
+//! many deposits it credits. It does not mine blocks that have neither.
 
 use std::{
     sync::{
@@ -232,6 +234,8 @@ impl Client {
         let template = builder.build()?;
         let hash = template.header.hash();
         let target_bits = template.header.bits;
+        let reward = template.reward.to_grains();
+        let deposits = template.deposits;
         // The proof may arrive before the response to the push
         self.pushed.lock().push(hash, template, Instant::now());
         let votes = if self.config.vote {
@@ -245,6 +249,8 @@ impl Client {
             "name": NAME,
             "block_hash": const_hex::encode(hash.0),
             "target_bits": target_bits,
+            "reward": reward,
+            "deposits": deposits,
             "votes": votes,
         }))
     }
@@ -475,8 +481,11 @@ pub fn spawn(
 mod tests {
     use super::*;
     use crate::{
-        test_util::TestChain,
-        types::{Body, Header, MainRef, orchard},
+        block_builder::MAIN_REF_CONFIRMATIONS,
+        test_util::{MainEvents, TestChain},
+        types::{
+            Amount, Body, Deposit, DepositAddress, Header, MainRef, orchard,
+        },
     };
 
     fn template(time: u32) -> (HeaderHash, BlockTemplate) {
@@ -492,7 +501,28 @@ mod tests {
             merkle_root: body.compute_merkle_root(),
             orchard_root: orchard::Anchor::empty_tree(),
         };
-        (header.hash(), BlockTemplate { header, body })
+        let template = BlockTemplate {
+            header,
+            body,
+            reward: Amount::ZERO,
+            deposits: 0,
+        };
+        (template.header.hash(), template)
+    }
+
+    fn client(test: &TestChain) -> Client {
+        Client {
+            chain: test.chain.clone(),
+            config: Config {
+                url: "http://localhost:1".parse().unwrap(),
+                token: "secret".to_owned(),
+                vote: true,
+            },
+            http: ureq::Agent::new(),
+            pushed: Mutex::new(PushedBlocks::default()),
+            refresh: AtomicBool::new(false),
+            stop: Arc::new(AtomicBool::new(false)),
+        }
     }
 
     #[test]
@@ -522,22 +552,46 @@ mod tests {
         assert!(!format!("{config:?}").contains("secret"));
     }
 
+    /// The pool only mines blocks that pay fees or credit deposits
+    #[test]
+    fn work_says_what_a_block_is_good_for() {
+        let test = TestChain::new();
+        let client = client(&test);
+        let wallet = test.new_wallet("wallet", 1);
+        let mut builder = BlockBuilder::new(test.chain.clone(), wallet.clone());
+        let mut work = || client.get_work(&mut builder).unwrap();
+        let empty = work();
+        assert_eq!(empty["reward"], 0);
+        assert_eq!(empty["deposits"], 0);
+        let deposit = |address| Deposit {
+            address,
+            value: Amount::from_grains(100_000),
+        };
+        let events = MainEvents {
+            deposits: vec![
+                deposit(wallet.get_new_deposit_address().unwrap()),
+                // Not a valid address, so it is not credited
+                deposit(DepositAddress([0xff; 32])),
+            ],
+            payouts: Vec::new(),
+        };
+        let slot = test.chain.main_chain().slot();
+        test.scruple.add_events(slot, &events);
+        // Blocks do not refer to the latest scruple blocks
+        for _ in 0..MAIN_REF_CONFIRMATIONS {
+            assert_eq!(work()["deposits"], 0);
+            test.scruple.add_block(Vec::new());
+        }
+        let work = work();
+        assert_eq!(work["reward"], 0);
+        assert_eq!(work["deposits"], 1);
+    }
+
     /// A pool mines a block, and sends the proof back
     #[test]
     fn proof_completes_a_block() {
         let test = TestChain::new();
-        let client = Client {
-            chain: test.chain.clone(),
-            config: Config {
-                url: "http://localhost:1".parse().unwrap(),
-                token: "secret".to_owned(),
-                vote: true,
-            },
-            http: ureq::Agent::new(),
-            pushed: Mutex::new(PushedBlocks::default()),
-            refresh: AtomicBool::new(false),
-            stop: Arc::new(AtomicBool::new(false)),
-        };
+        let client = client(&test);
         let wallet = test.new_wallet("wallet", 1);
         let mut builder = BlockBuilder::new(test.chain.clone(), wallet);
         let work = client.get_work(&mut builder).unwrap();

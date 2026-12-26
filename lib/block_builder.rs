@@ -13,7 +13,7 @@ use crate::{
 
 /// Number of scruple blocks that must follow the scruple block that we refer
 /// to, so that short scruple reorgs do not disconnect our blocks
-const MAIN_REF_CONFIRMATIONS: u32 = 2;
+pub(crate) const MAIN_REF_CONFIRMATIONS: u32 = 6;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -45,6 +45,10 @@ struct CachedCoinbase {
 pub struct BlockTemplate {
     pub header: Header,
     pub body: Body,
+    /// What the block pays its miner
+    pub reward: Amount,
+    /// Number of deposits that the block credits
+    pub deposits: usize,
 }
 
 impl BlockTemplate {
@@ -150,21 +154,21 @@ impl BlockBuilder {
             transactions: candidate.transactions.clone(),
         };
         let header = self.chain.build_header(&candidate, &body)?;
-        Ok(BlockTemplate { header, body })
+        Ok(BlockTemplate {
+            header,
+            body,
+            reward: candidate.fees,
+            deposits: candidate.deposits,
+        })
     }
 
     /// How a scruple block should vote on the withdrawal bundles of our slot
     pub fn vote(&self) -> Result<Value, Error> {
         let main_chain = self.chain.main_chain();
+        // Must come first: a bundle that scruple pays in the meantime is either
+        // still owed here, or paid by the blocks that are looked at next
         let info = main_chain.drivechain_info()?;
-        let withdrawals = {
-            let rotxn =
-                self.chain.env().read_txn().map_err(chain::Error::from)?;
-            self.chain
-                .state()
-                .get_bundle(&rotxn)
-                .map_err(chain::Error::from)?
-        };
+        let withdrawals = self.chain.get_unpaid_bundle()?;
         let slot = main_chain.slot();
         let to_approve = bundle::to_approve(&withdrawals, &info, slot);
         Ok(bundle::vote(&info, slot, to_approve.as_ref()))

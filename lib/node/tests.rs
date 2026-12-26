@@ -21,7 +21,7 @@ use crate::{
         orchard::Frontier,
     },
     util::unix_time,
-    wallet::{ANCHOR_DEPTH, Payment, Wallet},
+    wallet::{Payment, Wallet},
 };
 
 const SLOT: u8 = 1;
@@ -186,9 +186,6 @@ fn nodes_agree_from_deposit_to_payout() {
     assert_eq!((alice.balance(), bob.state()), (100_000, (100_000, 0)));
 
     // Private payment. Alice mines it, so she gets her fee back.
-    for _ in 0..ANCHOR_DEPTH {
-        network.mine(&mut alice);
-    }
     let payment = Payment {
         address: bob.wallet.get_new_address().unwrap(),
         value: Amount::from_grains(50_000),
@@ -199,9 +196,6 @@ fn nodes_agree_from_deposit_to_payout() {
     assert_eq!((alice.balance(), bob.balance()), (50_000, 50_000));
 
     // Bob withdraws, and alice learns about it from him
-    for _ in 0..ANCHOR_DEPTH {
-        network.mine(&mut alice);
-    }
     agree(&[&alice, &bob]);
     let withdrawal = Withdrawal {
         receiver: format!("xsl1:{}", "01".repeat(32)).parse().unwrap(),
@@ -234,7 +228,12 @@ fn nodes_agree_from_deposit_to_payout() {
     scruple.add_events(SLOT + 1, &payout);
     network.mine(&mut alice);
     assert_eq!(alice.state(), (80_000, 1));
+    // That was the payout of another slot
+    assert_eq!(alice.builder.vote().unwrap()["vote"], "up");
     scruple.add_events(SLOT, &payout);
+    // Do not pay it again, although no block refers to the payout yet
+    assert_eq!(alice.builder.vote().unwrap()["vote"], "abstain");
+    assert_eq!(alice.state(), (80_000, 1));
     network.mine(&mut alice);
     agree(&[&alice, &bob]);
     assert_eq!(alice.state(), (80_000, 0));
@@ -332,9 +331,7 @@ fn light_wallets_are_served() {
     assert_eq!(status(None).tip, None);
 
     network.scruple.add_events(SLOT, &alice.deposit(100_000));
-    for _ in 0..=ANCHOR_DEPTH {
-        network.mine(&mut alice);
-    }
+    network.mine(&mut alice);
     assert_eq!(status(None).tip.unwrap().hash, alice.tip().unwrap());
     let tree = get(&format!("{}?height=5", path::TREE));
     assert!(light::decode::<Option<TreeState>>(&tree).unwrap().is_none());

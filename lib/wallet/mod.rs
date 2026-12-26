@@ -41,13 +41,6 @@ mod htlc_tests;
 #[cfg(test)]
 mod tests;
 
-/// Number of blocks behind the tip to anchor spends against, rather than the
-/// tip itself. This avoids pinning a spend to the latest block (a timing
-/// correlator), and keeps transactions valid during short reorgs. Newer notes
-/// are not spendable yet, so this trades latency for privacy; it is a policy,
-/// not a consensus rule.
-pub const ANCHOR_DEPTH: u32 = 3;
-
 /// Number of unused deposit addresses to watch, so that deposits are found
 /// after restoring a wallet from its seed
 const DEPOSIT_LOOKAHEAD: u32 = 20;
@@ -821,12 +814,6 @@ impl Wallet {
         Self::put_shard_tree(rwtxn, db_txn, shard_tree)
     }
 
-    /// Whether a note is deep enough to be spent, if the tip is at the
-    /// specified height
-    fn is_spendable(note: &WalletNote, tip_height: u32) -> bool {
-        note.height.saturating_add(ANCHOR_DEPTH) <= tip_height
-    }
-
     /// If `replaces` is specified, then the selection includes at least one of
     /// the notes that this mempool transaction spends, so that only one of the
     /// two transactions can be mined.
@@ -840,17 +827,11 @@ impl Wallet {
         R: orchard::CryptoRng,
     {
         let rwtxn = self.env.write_txn()?;
-        let Some((tip_height, _)) = self.blocks.last(&rwtxn)? else {
-            return Err(Error::NotEnoughFunds);
-        };
         let mut candidates = Vec::new();
         let mut replaced = Vec::new();
         {
             let mut notes = self.notes.iter(&rwtxn)?;
             while let Some((nullifier, note)) = notes.next()? {
-                if !Self::is_spendable(&note, tip_height) {
-                    continue;
-                }
                 match self.unconfirmed_spends.try_get(&rwtxn, &nullifier)? {
                     None => candidates.push(note),
                     Some(txid) if replaces == Some(txid) => replaced.push(note),
@@ -879,19 +860,18 @@ impl Wallet {
         if total < value || selected.is_empty() {
             return Err(Error::NotEnoughFunds);
         }
-        // Every block has a checkpoint
-        let depth = ANCHOR_DEPTH as usize;
+        // The last block's checkpoint
         let (shard_tree, _db_txn, _rwtxn) =
             self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
         let anchor = shard_tree
-            .root_at_checkpoint_depth(Some(depth))?
+            .root_at_checkpoint_depth(Some(0))?
             .ok_or(Error::NotEnoughFunds)?
             .into();
         let notes = selected
             .into_iter()
             .map(|note| {
                 let path = shard_tree
-                    .witness_at_checkpoint_depth(note.position.0, depth)?
+                    .witness_at_checkpoint_depth(note.position.0, 0)?
                     .ok_or(Error::NotEnoughFunds)?;
                 Ok((note, path.into()))
             })
@@ -1170,7 +1150,7 @@ impl Wallet {
     }
 
     /// Create the signed transaction, once the notes that it spends are
-    /// spendable: sets their Merkle paths, and creates the proof, which takes
+    /// in a block: sets their Merkle paths, and creates the proof, which takes
     /// a while. The txid stays the same.
     pub fn finish_unsigned_transaction<R>(
         &self,
@@ -1183,33 +1163,26 @@ impl Wallet {
         let spends = transaction.unwitnessed_spends();
         if !spends.is_empty() {
             let rwtxn = self.env.write_txn()?;
-            let tip_height = self
-                .blocks
-                .last(&rwtxn)?
-                .map(|(height, _)| height)
-                .ok_or(Error::NotEnoughFunds)?;
             let mut positions = Vec::new();
             for (action, nullifier) in spends {
                 let note = self
                     .notes
                     .try_get(&rwtxn, &nullifier)?
-                    .filter(|note| Self::is_spendable(note, tip_height))
                     .ok_or(Error::NotEnoughFunds)?;
                 positions.push((action, note.position));
             }
-            // Every block has a checkpoint
-            let depth = ANCHOR_DEPTH as usize;
+            // The last block's checkpoint
             let (shard_tree, _db_txn, _rwtxn) =
                 self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
             let anchor = shard_tree
-                .root_at_checkpoint_depth(Some(depth))?
+                .root_at_checkpoint_depth(Some(0))?
                 .ok_or(Error::NotEnoughFunds)?
                 .into();
             let witnesses = positions
                 .into_iter()
                 .map(|(action, position)| {
                     let path = shard_tree
-                        .witness_at_checkpoint_depth(position.0, depth)?
+                        .witness_at_checkpoint_depth(position.0, 0)?
                         .ok_or(Error::NotEnoughFunds)?;
                     Ok((action, path.into()))
                 })
@@ -1222,9 +1195,6 @@ impl Wallet {
     pub fn get_balance(&self) -> Result<Balance, Error> {
         let rotxn = self.env.read_txn()?;
         let mut balance = Balance::default();
-        let Some((tip_height, _)) = self.blocks.last(&rotxn)? else {
-            return Ok(balance);
-        };
         let mut notes = self.notes.iter(&rotxn)?;
         while let Some((nullifier, note)) = notes.next()? {
             let value = note.note.value();
@@ -1232,9 +1202,7 @@ impl Wallet {
                 .total
                 .checked_add(value)
                 .ok_or(AmountOverflowError)?;
-            if Self::is_spendable(&note, tip_height)
-                && !self.unconfirmed_spends.contains_key(&rotxn, &nullifier)?
-            {
+            if !self.unconfirmed_spends.contains_key(&rotxn, &nullifier)? {
                 balance.available = balance
                     .available
                     .checked_add(value)
