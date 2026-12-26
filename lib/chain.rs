@@ -283,10 +283,12 @@ impl Chain {
                 let main_chain = MainChain::new(source, Some(genesis))?;
                 match main_chain.tip() {
                     Err(err) if err.is_fatal() => return Err(err.into()),
-                    Err(err) => tracing::warn!(
-                        "starting without scruple: {:#}",
-                        ErrorChain::new(&err),
-                    ),
+                    Err(err) => {
+                        tracing::warn!(
+                            "starting without scruple: {:#}",
+                            ErrorChain::new(&err),
+                        )
+                    }
                     Ok(_) => (),
                 }
                 main_chain

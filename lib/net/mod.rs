@@ -453,7 +453,7 @@ impl Net {
                             .await
                             .inspect_err(|err| tracing::error!(message = %ErrorChain::new(err)))
                     },
-                    runtime
+                    runtime,
                 );
             }
             DialKnownPeersHandle(join_map)

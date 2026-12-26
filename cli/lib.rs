@@ -317,9 +317,7 @@ where
             use utoipa::OpenApi as _;
             let mut schema =
                 dark_scruple_app_rpc_api::open_api::RpcDoc::openapi();
-            schema.merge(
-                dark_scruple_app_rpc_api::node::PrivateRpcDoc::openapi(),
-            );
+            schema.merge(dark_scruple_app_rpc_api::node::PrivateRpcDoc::openapi());
             schema.merge(dark_scruple_app_rpc_api::node::RpcDoc::openapi());
             schema.merge(dark_scruple_app_rpc_api::wallet::RpcDoc::openapi());
             schema.to_pretty_json()?

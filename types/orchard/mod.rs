@@ -748,10 +748,7 @@ impl BundleFromParts for Authorized {
             .map(native_action)
             .collect::<Result<Vec<_>, _>>()?;
         let native_actions = NonEmpty { head, tail };
-        let native = orchard::bundle::Bundle::<
-            orchard::bundle::Authorized,
-            i64,
-        >::try_from_parts(
+        let native = orchard::bundle::Bundle::<orchard::bundle::Authorized, i64>::try_from_parts(
             native_actions,
             flags,
             value_balance,
@@ -1785,11 +1782,10 @@ impl Bundle<InProgress<BundleProof, Unauthorized>> {
     {
         let bundle = self.0.map_authorization(
             &mut (),
-            |_: &mut (), _: &InProgress<BundleProof, Unauthorized>,
-                spend_auth: <Unauthorized as InProgressSignatures>::SpendAuth
-            | spend_auth,
-            |&mut (), auth: InProgress<BundleProof, Unauthorized>|
-                peel_inprogress_proof(auth),
+            |_: &mut (),
+             _: &InProgress<BundleProof, Unauthorized>,
+             spend_auth: <Unauthorized as InProgressSignatures>::SpendAuth| spend_auth,
+            |&mut (), auth: InProgress<BundleProof, Unauthorized>| peel_inprogress_proof(auth),
         );
         bundle
             .apply_signatures(rng, sighash, signing_keys)
