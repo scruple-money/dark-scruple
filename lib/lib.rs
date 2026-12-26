@@ -18,5 +18,6 @@ mod test_util;
 pub mod types;
 pub mod util;
 pub mod wallet;
+pub mod wallet_server;
 
 pub use heed;

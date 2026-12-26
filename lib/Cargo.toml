@@ -7,6 +7,8 @@ publish.workspace = true
 version.workspace = true
 
 [dependencies]
+anyhow = { workspace = true }
+axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 bincode = { workspace = true }
 blake3 = { workspace = true }
 borsh = { workspace = true }
@@ -32,7 +34,7 @@ sneed = { workspace = true, features = ["observe"] }
 thiserror = { workspace = true }
 dark_scruple_types = { path = "../types", features = ["heed", "shardtree"] }
 tiny-bip39 = { workspace = true }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "time"] }
+tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 tokio-stream = { workspace = true, features = ["sync"] }
 tokio-util = { workspace = true, features = ["join-map", "rt"] }
 tracing = { workspace = true }
@@ -42,7 +44,6 @@ url = { workspace = true }
 zip32 = { workspace = true }
 
 [dev-dependencies]
-anyhow = { workspace = true }
 bytemuck = { workspace = true }
 blake2b_simd = { workspace = true }
 frost-rerandomized = { workspace = true }

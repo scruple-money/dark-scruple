@@ -7,6 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use orchard::note::ExtractedNoteCommitment;
 use temp_dir::TempDir;
 
 use super::{Config, FatalErrorTx, Node};
@@ -14,7 +15,11 @@ use crate::{
     block_builder::BlockBuilder,
     consensus::WITHDRAWAL_WINDOW,
     test_util::{FakeScruple, MainEvents},
-    types::{Amount, BlockHash, Deposit, Payout, Transaction, Withdrawal},
+    types::{
+        Amount, BlockHash, Deposit, Payout, Transaction, Withdrawal,
+        light::{self, CompactBlock, CompactTx, TreeState, path},
+        orchard::Frontier,
+    },
     util::unix_time,
     wallet::{ANCHOR_DEPTH, Payment, Wallet},
 };
@@ -291,4 +296,106 @@ fn node_stops_if_scruple_is_on_another_chain() {
         .unwrap();
     assert!(err.err.contains("another chain"), "{err}");
     assert_eq!(node.tip(), tip);
+}
+
+/// A light wallet can pay, and follow the chain, with what a node serves
+#[test]
+fn light_wallets_are_served() {
+    let network = Network::new();
+    let mut alice = network.start(1, None);
+    let listener = network
+        .runtime
+        .block_on(tokio::net::TcpListener::bind("localhost:0"))
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = network
+        .runtime
+        .spawn(crate::wallet_server::run(alice.node.clone(), listener));
+    let get = |path: &str| {
+        let mut body = Vec::new();
+        let response = ureq::get(&format!("{url}{path}")).call().unwrap();
+        std::io::Read::read_to_end(&mut response.into_reader(), &mut body)
+            .unwrap();
+        body
+    };
+    let status = |after: Option<u64>| {
+        let after =
+            after.map_or(String::new(), |after| format!("?after={after}"));
+        let body = get(&format!("{}{after}", path::STATUS));
+        serde_json::from_slice::<light::Status>(&body).unwrap()
+    };
+
+    let info: light::Info = serde_json::from_slice(&get(path::INFO)).unwrap();
+    assert_eq!(info.api_version, light::API_VERSION);
+    let chain_id = const_hex::encode(alice.node.chain().chain_id());
+    assert_eq!((info.chain_id, info.slot), (chain_id, SLOT));
+    assert_eq!(status(None).tip, None);
+
+    network.scruple.add_events(SLOT, &alice.deposit(100_000));
+    for _ in 0..=ANCHOR_DEPTH {
+        network.mine(&mut alice);
+    }
+    assert_eq!(status(None).tip.unwrap().hash, alice.tip().unwrap());
+    let tree = get(&format!("{}?height=5", path::TREE));
+    assert!(light::decode::<Option<TreeState>>(&tree).unwrap().is_none());
+
+    // Pay
+    assert_eq!(alice.balance(), 100_000);
+    let transaction = alice
+        .wallet
+        .create_transaction(rand::rng(), None, None, Amount::from_grains(FEE))
+        .unwrap();
+    let submit = |body: &[u8]| {
+        let url = format!("{url}{}", path::SUBMIT);
+        match ureq::post(&url).send_bytes(body) {
+            Ok(response) => response.status(),
+            Err(ureq::Error::Status(status, _)) => status,
+            Err(err) => panic!("{err}"),
+        }
+    };
+    assert_eq!(submit(&[1, 2]), 400);
+    // The server may still be counting the last block
+    let mut seen = status(None);
+    assert_eq!(submit(&light::encode(&transaction)), 200);
+    wait_for("the payment is served", || {
+        let mempool = get(path::MEMPOOL);
+        let mempool: Vec<CompactTx> = light::decode(&mempool).unwrap();
+        mempool.iter().any(|tx| tx.txid == transaction.txid())
+    });
+    // Waiting for a change ends when there is one
+    let start = Instant::now();
+    seen = status(Some(seen.revision));
+    assert!(start.elapsed() < Duration::from_secs(25));
+    network.mine(&mut alice);
+    while seen.tip.unwrap().hash != alice.tip().unwrap() {
+        seen = status(Some(seen.revision));
+    }
+
+    // The blocks are a chain with everything that belongs to the tree
+    let blocks = get(&format!("{}?from=0&limit=1000", path::BLOCKS));
+    let blocks: Vec<CompactBlock> = light::decode(&blocks).unwrap();
+    let mut frontier = Frontier::empty();
+    let mut parent = None;
+    for block in &blocks {
+        assert_eq!(block.prev_hash, parent);
+        parent = Some(block.hash);
+        let actions = block.transactions.iter().flat_map(|tx| &tx.actions);
+        let actions = block.coinbase.iter().chain(actions);
+        let cmxs = actions.map(|action| action.parse().unwrap().cmx());
+        for pegged in &block.pegged {
+            let cmx = ExtractedNoteCommitment::from_bytes(pegged).unwrap();
+            assert!(frontier.append(&cmx.into()));
+        }
+        for cmx in cmxs {
+            assert!(frontier.append(&cmx.into()));
+        }
+        assert_eq!(block.orchard_root, frontier.root().into());
+    }
+    assert_eq!(parent, alice.tip());
+    let last = blocks.last().unwrap();
+    assert_eq!(last.height as usize + 1, blocks.len());
+    assert_eq!(last.transactions[0].txid, transaction.txid());
+    assert_eq!(last.transactions[0].fee, Amount::from_grains(FEE));
+    assert!(!last.coinbase.is_empty() && !blocks[0].pegged.is_empty());
+    server.abort();
 }

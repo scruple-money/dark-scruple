@@ -1,0 +1,11 @@
+# TLS for a node with `--wallet-server 127.0.0.1:4180`. Replace the name with your own.
+light.example.com {
+	encode gzip
+	# Do not record who asks for what. That is also Caddy's default.
+	reverse_proxy 127.0.0.1:4180 {
+		# Wallets wait up to 30 seconds for the next block
+		transport http {
+			response_header_timeout 60s
+		}
+	}
+}

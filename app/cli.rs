@@ -35,6 +35,8 @@ pub struct Config {
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
     pub wallet_dir: PathBuf,
+    /// Where to serve light wallets, if at all
+    pub wallet_server: Option<String>,
 }
 
 impl Config {
@@ -58,6 +60,7 @@ impl Config {
             rpc_addr,
             server_names,
             wallet_dir,
+            wallet_server,
         } = self;
         let add_peers = std::fmt::from_fn(|f| {
             f.debug_set()
@@ -86,6 +89,7 @@ impl Config {
             %rpc_addr,
             ?server_names,
             wallet_dir = %wallet_dir.display(),
+            wallet_server,
             msg,
         )
     }
@@ -266,6 +270,11 @@ pub(super) struct Cli {
     /// Data directory for storing wallet data
     #[arg(long)]
     wallet_dir: Option<PathBuf>,
+    /// Let light wallets use this node, over HTTP at this address, for example
+    /// `127.0.0.1:4180`. This cannot reach the node's own wallet, so it can be
+    /// public, but it should be behind a proxy with TLS then.
+    #[arg(long, value_name = "HOST:PORT")]
+    wallet_server: Option<String>,
 }
 
 impl Cli {
@@ -335,6 +344,7 @@ impl Cli {
             rpc_addr: self.rpc_addr,
             server_names: HashSet::from_iter(self.server_names),
             wallet_dir,
+            wallet_server: self.wallet_server,
         })
     }
 }

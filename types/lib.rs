@@ -18,6 +18,7 @@ pub use hashes::{
     BlockHash, Hash, HeaderHash, MainBlockHash, MerkleRoot,
     PendingWithdrawalId, Txid, hash,
 };
+pub mod light;
 mod main_block;
 pub use main_block::{
     Deposit, DepositAddress, MainBlock, ParseScrupleAddressError, Payout,

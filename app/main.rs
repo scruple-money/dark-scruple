@@ -236,6 +236,25 @@ fn main() -> anyhow::Result<()> {
     };
     let app =
         app::App::new(app_config, fatal_error_tx.clone()).inspect(|app| {
+            if let Some(addr) = config.wallet_server {
+                let node = dark_scruple::node::Node::clone(&app.node);
+                app.runtime.spawn(dark_scruple::node::supervise(
+                    "Wallet server",
+                    async move {
+                        let listener = tokio::net::TcpListener::bind(&addr)
+                            .await
+                            .map_err(|err| {
+                                std::io::Error::new(
+                                    err.kind(),
+                                    format!("cannot listen on {addr}: {err}"),
+                                )
+                            })?;
+                        tracing::info!("serving wallets on http://{addr}");
+                        dark_scruple::wallet_server::run(node, listener).await
+                    },
+                    fatal_error_tx.clone(),
+                ));
+            }
             // spawn rpc server
             app.runtime.spawn({
                 let app = app.clone();

@@ -44,7 +44,7 @@ features = ["glow", "wayland", "web_screen_reader", "x11"]
 
 [dependencies.tokio]
 workspace = true
-features = ["macros", "rt-multi-thread", "signal"]
+features = ["macros", "net", "rt-multi-thread", "signal"]
 
 [lints]
 workspace = true

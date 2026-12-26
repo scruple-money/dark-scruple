@@ -15,6 +15,7 @@ version = "0.27.0"
 
 [workspace.dependencies]
 anyhow = "1.0.72"
+axum = { version = "0.8", default-features = false }
 bech32 = "0.11"
 bincode = "1.3.3"
 blake2b_simd = "1.0.3"
@@ -43,6 +44,7 @@ orchard = "0.17.0"
 parking_lot = "0.12.3"
 pasta_curves = "0.6.4"
 poll-promise = "0.3.0"
+postcard = { version = "1.1.3", default-features = false }
 quinn = "0.11.6"
 rand = { version = "0.10", default-features = false }
 # frost-core's, which is older than that of the curves

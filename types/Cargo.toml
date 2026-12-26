@@ -17,6 +17,7 @@ incrementalmerkletree = { workspace = true }
 nonempty = { workspace = true, features = ["serialize"] }
 orchard = { workspace = true }
 parking_lot = { workspace = true, optional = true }
+postcard = { workspace = true, features = ["alloc"] }
 rand = { workspace = true, features = ["chacha"] }
 rayon = { workspace = true }
 reddsa = { workspace = true, features = ["thiserror"] }
