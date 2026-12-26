@@ -38,10 +38,10 @@ use task::ConnectionTask;
 pub(in crate::net) use task::sync_permits;
 
 /// Oldest peer version that follows the same consensus rules as this node.
-/// 0.26.0 derives the chain ID from scruple's genesis block.
+/// 0.27.0 has shorter headers.
 pub const MIN_PEER_VERSION: Version = Version {
     major: 0,
-    minor: 26,
+    minor: 27,
     patch: 0,
 };
 

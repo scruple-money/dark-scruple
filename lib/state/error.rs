@@ -75,8 +75,6 @@ pub enum InvalidBlock {
     CoinbaseNegative,
     #[error("coinbase creates {value}, but the fees are only {fees}")]
     CoinbaseValue { value: Amount, fees: Amount },
-    #[error("incorrect height ({height}), expected {expected}")]
-    Height { height: u32, expected: u32 },
     #[error("scruple reference is not a descendant of the parent's reference")]
     MainRef,
     #[error("header does not commit to the body")]
@@ -112,6 +110,8 @@ pub enum Error {
     IncompatibleVersion(#[from] IncompatibleVersion),
     #[error("invalid block")]
     InvalidBlock(#[from] InvalidBlock),
+    #[error("the note commitment tree after height {0} is missing")]
+    NoFrontier(u32),
     #[error("block {} is not the tip", const_hex::encode(.0))]
     NotTip(Hash),
 }

@@ -179,6 +179,14 @@ impl<const ENABLE_PRIVATE_API: bool>
         let Some(block) = self.try_get_block(block_hash)? else {
             return Ok(None);
         };
+        let height = {
+            let chain = self.app.node.chain();
+            let rotxn = chain.env().read_txn().map_err(custom_err)?;
+            chain
+                .archive()
+                .get_height(&rotxn, block_hash)
+                .map_err(custom_err)?
+        };
         let transactions = block
             .body
             .transactions
@@ -192,6 +200,7 @@ impl<const ENABLE_PRIVATE_API: bool>
             .collect::<std::io::Result<_>>()
             .map_err(custom_err)?;
         Ok(Some(rpc_api::node::get_block::BlockVerbose {
+            height,
             header: block.header,
             aux_proof: block.aux_proof,
             body: rpc_api::node::get_block::BodyVerbose {

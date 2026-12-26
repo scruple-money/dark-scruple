@@ -359,7 +359,6 @@ impl Client {
         }
         tracing::info!(
             %block_hash,
-            height = block.header.height,
             transactions = block.body.transactions.len(),
             "the pool mined a block",
         );
@@ -374,9 +373,8 @@ impl Client {
             let rotxn =
                 self.chain.env().read_txn().map_err(chain::Error::from)?;
             self.chain
-                .state()
-                .is_active(&rotxn, &block.header, block_hash)
-                .map_err(chain::Error::from)?
+                .try_get_active_height(&rotxn, block_hash)?
+                .is_some()
         };
         Ok(if is_active {
             "new tip"
@@ -481,16 +479,15 @@ mod tests {
         types::{Body, Header, MainRef, orchard},
     };
 
-    fn template(height: u32) -> (HeaderHash, BlockTemplate) {
+    fn template(time: u32) -> (HeaderHash, BlockTemplate) {
         let body = Body::default();
         let header = Header {
-            height,
             prev_side_hash: None,
             main_ref: MainRef {
                 height: 0,
                 hash: Default::default(),
             },
-            time: 0,
+            time,
             bits: 0,
             merkle_root: body.compute_merkle_root(),
             orchard_root: orchard::Anchor::empty_tree(),

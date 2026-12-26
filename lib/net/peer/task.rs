@@ -150,12 +150,12 @@ impl ConnectionTask {
             let chain = ctxt.chain.clone();
             let stored = spawn_blocking(move || {
                 let mut stored = false;
-                for block in &blocks {
+                for (count, block) in (1..).zip(&blocks) {
                     stored |= chain.store_block(block)?;
                     // Many blocks may refer to scruple blocks that were not
                     // read yet, which is slow. Making progress visible while
                     // doing so lets other peers sync from us.
-                    if stored && block.header.height % 100 == 0 {
+                    if stored && count % 100 == 0 {
                         let _: bool = chain.activate_best_chain()?;
                     }
                 }

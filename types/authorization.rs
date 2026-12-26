@@ -32,14 +32,13 @@ pub fn verify_transaction(transaction: &Transaction) -> Result<(), Error> {
 }
 
 pub fn verify_coinbase(
-    height: u32,
     prev_side_hash: Option<BlockHash>,
     coinbase: &Coinbase,
 ) -> Result<(), Error> {
     match &coinbase.orchard_bundle {
         None => Ok(()),
         Some(bundle) => {
-            let sighash = Coinbase::sighash(height, prev_side_hash, bundle);
+            let sighash = Coinbase::sighash(prev_side_hash, bundle);
             verify_bundle(bundle, &sighash)
         }
     }
@@ -57,13 +56,7 @@ pub fn verify_block(block: &Block) -> Result<(), Error> {
     // the same thread, and deadlock.
     std::sync::LazyLock::force(&orchard::VERIFYING_KEY);
     let (coinbase, transactions) = rayon::join(
-        || {
-            verify_coinbase(
-                header.height,
-                header.prev_side_hash,
-                &body.coinbase,
-            )
-        },
+        || verify_coinbase(header.prev_side_hash, &body.coinbase),
         || {
             body.transactions
                 .par_iter()

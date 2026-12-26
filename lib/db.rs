@@ -74,10 +74,10 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.26.0 derives the chain ID from scruple's genesis block.
+/// 0.27.0 has shorter headers, and only keeps some note commitment trees.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 26,
+    minor: 27,
     patch: 0,
 };
 

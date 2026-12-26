@@ -82,7 +82,7 @@ struct FakeBlocks {
 impl FakeBlocks {
     fn tip(&self) -> MainRef {
         MainRef {
-            height: self.active.len() as u64 - 1,
+            height: self.active.len() as u32 - 1,
             hash: *self.active.last().unwrap(),
         }
     }
@@ -173,7 +173,7 @@ impl FakeScruple {
     }
 
     /// Abandon all blocks after the specified height
-    pub fn rewind(&self, height: u64) {
+    pub fn rewind(&self, height: u32) {
         self.blocks.lock().active.truncate(height as usize + 1);
     }
 
@@ -233,8 +233,12 @@ impl FakeScruple {
             .unwrap(),
             amount: merge_mine["amount"].as_u64(),
         };
-        let mut coinbase =
-            ScrupleTransaction::new_coinbase_to(height, version, hash, 0);
+        let mut coinbase = ScrupleTransaction::new_coinbase_to(
+            height.into(),
+            version,
+            hash,
+            0,
+        );
         coinbase.outputs = commitment.coinbase_outputs(&reward);
         let block = scruple_block(tip.hash, vec![coinbase]);
         json!({
@@ -260,7 +264,7 @@ impl FakeScruple {
                 let blocks = self.blocks.lock();
                 let height = params["from_height"]
                     .as_u64()
-                    .unwrap_or(blocks.tip().height);
+                    .unwrap_or(blocks.tip().height.into());
                 let headers: Vec<_> = blocks
                     .active
                     .get(height as usize)
@@ -428,7 +432,6 @@ impl TestChain {
             )
             .map_err(invalid)?;
         let header = Header {
-            height,
             prev_side_hash: tip.map(|(_, hash)| hash),
             main_ref,
             time: main_ref.height,
@@ -474,17 +477,25 @@ impl TestChain {
         }
     }
 
-    pub fn disconnect_tip(&self) {
-        let (_, tip) = self.tip().unwrap();
+    pub fn disconnect_tips(&self, count: usize) {
         let mut rwtxn = self.chain.env().write_txn().unwrap();
+        let state = self.chain.state();
         let archive = self.chain.archive();
-        let header = archive.get_header(&rwtxn, tip).unwrap();
-        let body = archive.get_body(&rwtxn, tip).unwrap();
-        self.chain
-            .state()
-            .disconnect_tip(&mut rwtxn, tip, &header, &body)
+        for _ in 0..count {
+            let (_, tip) = state.try_get_tip(&rwtxn).unwrap().unwrap();
+            let body = archive.get_body(&rwtxn, tip).unwrap();
+            state.disconnect_tip(&mut rwtxn, tip, &body).unwrap();
+        }
+        state
+            .restore_frontier(&mut rwtxn, |rotxn, hash| {
+                Ok::<_, state::Error>(archive.get_body(rotxn, hash).unwrap())
+            })
             .unwrap();
         rwtxn.commit().unwrap();
+    }
+
+    pub fn disconnect_tip(&self) {
+        self.disconnect_tips(1);
     }
 
     /// Root of the note commitment tree, value of all notes, and number of
@@ -509,11 +520,7 @@ impl TestChain {
         let (bundle, _) = builder.build(&mut rng).unwrap().unwrap();
         let bundle = bundle.create_proof(&mut rng).unwrap();
         let tip = self.tip();
-        let sighash = Coinbase::sighash(
-            tip.map_or(0, |(height, _)| height + 1),
-            tip.map(|(_, hash)| hash),
-            &bundle,
-        );
+        let sighash = Coinbase::sighash(tip.map(|(_, hash)| hash), &bundle);
         Coinbase {
             orchard_bundle: Some(
                 bundle.apply_signatures(&mut rng, sighash, &[]).unwrap(),

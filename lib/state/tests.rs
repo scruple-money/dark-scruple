@@ -8,9 +8,9 @@ use crate::{
     state::{InvalidAnchor, InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
     types::{
-        Amount, Coinbase, DepositAddress, MainBlock, MainBlockHash, Payout,
-        PendingWithdrawal, ScrupleAddress, Transaction, Txid, Withdrawal,
-        authorization, orchard as o,
+        Amount, Coinbase, Deposit, DepositAddress, MainBlock, MainBlockHash,
+        Payout, PendingWithdrawal, ScrupleAddress, Transaction, Txid,
+        Withdrawal, authorization, orchard as o,
     },
 };
 
@@ -252,4 +252,69 @@ fn bundle_is_open_during_the_window() {
     // Reorgs restore earlier bundles
     test.disconnect_tip();
     assert_eq!(bundle(), full);
+}
+
+/// Most frontiers are not kept, but computed again if they are needed
+#[test]
+fn old_frontiers_are_computed_again() {
+    let test = TestChain::new();
+    let wallet = test.new_wallet("wallet", 1);
+    let address = wallet.get_internal_address().unwrap();
+    let deposit_address = wallet.get_new_deposit_address().unwrap();
+    // Neither deposits nor coinbases may be left out
+    let mine = |height: u32| {
+        let deposits = (0..height % 3).map(|_| Deposit {
+            address: deposit_address,
+            value: Amount::from_grains(1_000),
+        });
+        let events = MainEvents {
+            deposits: deposits.collect(),
+            ..MainEvents::default()
+        };
+        let coinbase = if height % 400 == 150 {
+            test.coinbase(address, 0)
+        } else {
+            Coinbase::default()
+        };
+        test.try_mine(events, coinbase, Vec::new()).unwrap();
+    };
+    let state = test.chain.state();
+    // Returns the heights at which frontiers are kept, which must be correct
+    let check = || {
+        let rotxn = test.chain.env().read_txn().unwrap();
+        let (tip, _) = state.try_get_tip(&rotxn).unwrap().unwrap();
+        let root_at = |height| {
+            let hash = state.try_get_block_hash(&rotxn, height).unwrap();
+            let archive = test.chain.archive();
+            let header = archive.get_header(&rotxn, hash.unwrap()).unwrap();
+            header.orchard_root
+        };
+        let frontier = state.get_frontier(&rotxn).unwrap();
+        assert_eq!(root_at(tip), frontier.root().into());
+        let kept = (0..=tip + 1).filter(|height| {
+            let frontier = state.try_get_frontier_at(&rotxn, *height).unwrap();
+            frontier.is_some_and(|frontier| {
+                assert_eq!(root_at(*height), frontier.root().into());
+                true
+            })
+        });
+        kept.collect::<Vec<_>>()
+    };
+    (0..=1_150).for_each(mine);
+    assert_eq!(check(), [0, 1_000, 1_150]);
+    test.disconnect_tip();
+    assert_eq!(check(), [0, 1_000, 1_149]);
+    test.disconnect_tips(149);
+    assert_eq!(check(), [0, 1_000]);
+    // Starts at the multiple of the interval before the one that is gone
+    test.disconnect_tips(10);
+    assert_eq!(check(), [0, 990]);
+    // It continues like before
+    (991..=1_010).for_each(mine);
+    assert_eq!(check(), [0, 1_000, 1_010]);
+    // The tree is empty again without any block
+    test.disconnect_tips(1_011);
+    let rotxn = test.chain.env().read_txn().unwrap();
+    let frontier = state.get_frontier(&rotxn).unwrap();
+    assert_eq!(o::Anchor::empty_tree(), frontier.root().into());
 }

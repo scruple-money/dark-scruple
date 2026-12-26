@@ -198,7 +198,6 @@ impl Miner {
         let block = work.template.into_block(AuxProof(aux_proof));
         tracing::info!(
             block_hash = %block.hash(),
-            height = block.header.height,
             transactions = block.body.transactions.len(),
             "mined block",
         );

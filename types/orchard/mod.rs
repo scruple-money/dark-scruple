@@ -2769,21 +2769,16 @@ mod spend_auth_tests {
         let (bundle, _) = builder.build(&mut rng).unwrap().unwrap();
         let bundle = bundle.create_proof(&mut rng).unwrap();
         let parent = Some(crate::BlockHash([1; 32]));
-        let sighash = crate::Coinbase::sighash(3, parent, &bundle);
+        let sighash = crate::Coinbase::sighash(parent, &bundle);
         let coinbase = crate::Coinbase {
             orchard_bundle: Some(
                 bundle.apply_signatures(&mut rng, sighash, &[]).unwrap(),
             ),
         };
         assert_eq!(coinbase.value(), Some(Amount::from_grains(70)));
-        authorization::verify_coinbase(3, parent, &coinbase).unwrap();
-        for (height, parent) in
-            [(4, parent), (3, None), (3, Some(crate::BlockHash([2; 32])))]
-        {
-            assert!(
-                authorization::verify_coinbase(height, parent, &coinbase)
-                    .is_err()
-            );
+        authorization::verify_coinbase(parent, &coinbase).unwrap();
+        for parent in [None, Some(crate::BlockHash([2; 32]))] {
+            assert!(authorization::verify_coinbase(parent, &coinbase).is_err());
         }
         // Only the recipient can read the note
         let bundle = coinbase.orchard_bundle.as_ref().unwrap();

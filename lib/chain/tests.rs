@@ -19,10 +19,9 @@ fn header(
     let rotxn = chain.env().read_txn().unwrap();
     let parent_hash = parent.map(|(_, hash)| hash);
     Header {
-        height: parent.map_or(0, |(height, _)| height + 1),
         prev_side_hash: parent_hash,
         main_ref,
-        time: parent.map_or(1, |(height, _)| u64::from(height) + 2),
+        time: parent.map_or(1, |(height, _)| height + 2),
         bits: chain.archive().next_bits(&rotxn, parent_hash).unwrap(),
         merkle_root: Body::default().compute_merkle_root(),
         orchard_root: Anchor::empty_tree(),
@@ -39,7 +38,6 @@ fn proof_of_work_counts_for_a_single_block() {
     // The best that can be done before mining the parent is to refer to its
     // header
     let mut child = header(chain, None, main_ref);
-    child.height = 1;
     child.prev_side_hash = Some(BlockHash(parent.hash().0));
     let proofs = test
         .scruple
@@ -86,7 +84,7 @@ fn block_time_is_limited() {
     let try_store = |time: u64| {
         let block = Block {
             header: Header {
-                time,
+                time: time.try_into().unwrap(),
                 ..header(chain, Some(parent), main_ref)
             },
             aux_proof: dummy_aux_proof(),
@@ -141,7 +139,7 @@ fn store(
     let mut rwtxn = chain.env().write_txn().unwrap();
     chain.archive().put_block(&mut rwtxn, &block).unwrap();
     rwtxn.commit().unwrap();
-    (block.header.height, block.hash())
+    (parent.map_or(0, |(height, _)| height + 1), block.hash())
 }
 
 /// A block that refers to a scruple block that does not exist must not keep

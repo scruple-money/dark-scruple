@@ -52,18 +52,9 @@ impl BlockExplorer {
         });
         let is_current = self.block.as_ref().is_some_and(|block| {
             let chain = app.node.chain();
-            block.header.height == self.height
-                && chain
-                    .env()
-                    .read_txn()
-                    .ok()
-                    .and_then(|rotxn| {
-                        chain
-                            .state()
-                            .is_active(&rotxn, &block.header, block.hash())
-                            .ok()
-                    })
-                    .unwrap_or(false)
+            chain.env().read_txn().ok().and_then(|rotxn| {
+                chain.try_get_active_height(&rotxn, block.hash()).ok()?
+            }) == Some(self.height)
         });
         if !is_current {
             self.block = get_block(app, self.height).ok().flatten();

@@ -369,6 +369,20 @@ impl Chain {
         Ok(locator)
     }
 
+    /// Height of a block, if it is in the active chain
+    pub fn try_get_active_height(
+        &self,
+        rotxn: &RoTxn,
+        block_hash: BlockHash,
+    ) -> Result<Option<u32>, Error> {
+        let Some(height) = self.archive.try_get_height(rotxn, block_hash)?
+        else {
+            return Ok(None);
+        };
+        let active = self.state.try_get_block_hash(rotxn, height)?;
+        Ok((active == Some(block_hash)).then_some(height))
+    }
+
     /// The first active blocks after the first active block in `locator`
     pub fn get_blocks_after(
         &self,
@@ -377,11 +391,10 @@ impl Chain {
     ) -> Result<Vec<Block>, Error> {
         let mut height = 0;
         for block_hash in locator {
-            if let Some(header) =
-                self.archive.try_get_header(rotxn, *block_hash)?
-                && self.state.is_active(rotxn, &header, *block_hash)?
+            if let Some(active) =
+                self.try_get_active_height(rotxn, *block_hash)?
             {
-                height = header.height + 1;
+                height = active + 1;
                 break;
             }
         }
@@ -432,24 +445,13 @@ impl Chain {
             if self.archive.is_invalid(&rotxn, block_hash)? {
                 return Err(Error::KnownInvalid(block_hash));
             }
-            let expected_height = match header.prev_side_hash {
-                None => 0,
-                Some(parent) => {
-                    if self.archive.is_invalid(&rotxn, parent)? {
-                        return Err(invalid(InvalidBlock::Parent(parent)));
-                    }
-                    let parent = self
-                        .archive
-                        .try_get_header(&rotxn, parent)?
-                        .ok_or(Error::MissingParent(parent))?;
-                    parent.height + 1
+            if let Some(parent) = header.prev_side_hash {
+                if self.archive.is_invalid(&rotxn, parent)? {
+                    return Err(invalid(InvalidBlock::Parent(parent)));
                 }
-            };
-            if header.height != expected_height {
-                return Err(invalid(InvalidBlock::Height {
-                    height: header.height,
-                    expected: expected_height,
-                }));
+                if !self.archive.contains(&rotxn, parent)? {
+                    return Err(Error::MissingParent(parent));
+                }
             }
             let expected_bits =
                 self.archive.next_bits(&rotxn, header.prev_side_hash)?;
@@ -459,21 +461,16 @@ impl Chain {
                     expected: expected_bits,
                 }));
             }
+            let time = u64::from(header.time);
             if let Some(median) = self
                 .archive
                 .median_time_past(&rotxn, header.prev_side_hash)?
-                && header.time <= median
+                && time <= median
             {
-                return Err(invalid(InvalidBlock::Time {
-                    time: header.time,
-                    median,
-                }));
+                return Err(invalid(InvalidBlock::Time { time, median }));
             }
-            if header.time > unix_time() + MAX_FUTURE_BLOCK_TIME {
-                return Err(Error::TimeInFuture {
-                    block_hash,
-                    time: header.time,
-                });
+            if time > unix_time() + MAX_FUTURE_BLOCK_TIME {
+                return Err(Error::TimeInFuture { block_hash, time });
             }
         }
         // Whoever relayed the block may have replaced the body or the proof,
@@ -571,7 +568,7 @@ impl Chain {
         let mut cursor = main_ref.hash;
         for height in (start_height + 1..=main_ref.height).rev() {
             let main_block = self.get_main_block(cursor)?;
-            if main_block.height != height {
+            if main_block.height != u64::from(height) {
                 return Ok(Err(InvalidBlock::MainRef));
             }
             let prev_hash = main_block.prev_hash;
@@ -653,10 +650,10 @@ impl Chain {
         let mut branch = Vec::new();
         let mut cursor = block_hash;
         while let Some(block_hash) = cursor {
-            let header = self.archive.get_header(rotxn, block_hash)?;
-            if self.state.is_active(rotxn, &header, block_hash)? {
+            if self.try_get_active_height(rotxn, block_hash)?.is_some() {
                 break;
             }
+            let header = self.archive.get_header(rotxn, block_hash)?;
             cursor = header.prev_side_hash;
             branch.push((block_hash, header));
         }
@@ -669,12 +666,17 @@ impl Chain {
         rwtxn: &mut RwTxn,
         block_hash: BlockHash,
     ) -> Result<Body, Error> {
-        let header = self.archive.get_header(rwtxn, block_hash)?;
         let body = self.archive.get_body(rwtxn, block_hash)?;
-        self.state
-            .disconnect_tip(rwtxn, block_hash, &header, &body)?;
-        tracing::info!(%block_hash, height = header.height, "disconnected");
+        self.state.disconnect_tip(rwtxn, block_hash, &body)?;
+        tracing::info!(%block_hash, "disconnected");
         Ok(body)
+    }
+
+    /// This must be called after disconnecting blocks, once for all of them
+    fn restore_frontier(&self, rwtxn: &mut RwTxn) -> Result<(), Error> {
+        self.state.restore_frontier(rwtxn, |rotxn, block_hash| {
+            Ok(self.archive.get_body(rotxn, block_hash)?)
+        })
     }
 
     /// Delete transactions that are not valid any more, after adding those of
@@ -760,11 +762,12 @@ impl Chain {
                 let main_ref = header.main_ref;
                 let main_block = self.get_main_block(main_ref.hash)?;
                 let main_blocks = self.get_main_blocks(parent_ref, main_ref)?;
-                let main_blocks = if main_block.height != main_ref.height {
-                    Err(InvalidBlock::MainRef)
-                } else {
-                    main_blocks
-                };
+                let main_blocks =
+                    if main_block.height != u64::from(main_ref.height) {
+                        Err(InvalidBlock::MainRef)
+                    } else {
+                        main_blocks
+                    };
                 match main_blocks {
                     Ok(main_blocks) => {
                         connect.push((block_hash, header, main_blocks))
@@ -806,6 +809,7 @@ impl Chain {
             let body = self.disconnect_tip(&mut rwtxn, tip)?;
             disconnected.extend(body.transactions);
         }
+        self.restore_frontier(&mut rwtxn)?;
         for (block_hash, header, main_blocks) in &connect {
             let body = self.archive.get_body(&rwtxn, *block_hash)?;
             match self.state.connect_block(
@@ -827,11 +831,12 @@ impl Chain {
         if !disconnected.is_empty() {
             self.update_mempool_after_reorg(&mut rwtxn, disconnected)?;
         }
+        let height = self.state.try_get_tip(&rwtxn)?.map(|(height, _)| height);
         rwtxn.commit()?;
         if let Some((block_hash, header, _)) = connect.last() {
             tracing::info!(
                 %block_hash,
-                height = header.height,
+                height,
                 scruple_height = header.main_ref.height,
                 "new tip",
             );
@@ -846,17 +851,17 @@ impl Chain {
             let _lock = self.lock.lock();
             let mut rwtxn = self.env.write_txn()?;
             let mut disconnected = Vec::new();
-            if let Some(header) =
-                self.archive.try_get_header(&rwtxn, block_hash)?
-                && self.state.is_active(&rwtxn, &header, block_hash)?
+            if let Some(invalid_height) =
+                self.try_get_active_height(&rwtxn, block_hash)?
             {
                 while let Some((height, tip)) =
                     self.state.try_get_tip(&rwtxn)?
-                    && height >= header.height
+                    && height >= invalid_height
                 {
                     let body = self.disconnect_tip(&mut rwtxn, tip)?;
                     disconnected.extend(body.transactions);
                 }
+                self.restore_frontier(&mut rwtxn)?;
             }
             self.archive.invalidate_block(&mut rwtxn, block_hash)?;
             self.update_mempool_after_reorg(&mut rwtxn, disconnected)?;
@@ -919,13 +924,13 @@ impl Chain {
     /// tip refers to a later one already.
     pub fn get_candidate(
         &self,
-        confirmations: u64,
+        confirmations: u32,
     ) -> Result<Candidate, Error> {
         let main_tip = self.main_chain.tip()?.main_ref;
         let rotxn = self.env.read_txn()?;
-        let parent = self
-            .state
-            .try_get_tip(&rotxn)?
+        let tip = self.state.try_get_tip(&rotxn)?;
+        let height = tip.map_or(0, |(height, _)| height + 1);
+        let parent = tip
             .map(|(_, parent)| {
                 let header = self.archive.get_header(&rotxn, parent)?;
                 Ok::<_, Error>((parent, header))
@@ -947,13 +952,12 @@ impl Chain {
                 _ => {
                     let hash = self
                         .main_chain
-                        .active_hash(height)?
+                        .active_hash(height.into())?
                         .ok_or(mainchain::Error::NotActive(main_tip.hash))?;
                     MainRef { height, hash }
                 }
             }
         };
-        let height = parent.as_ref().map_or(0, |(_, parent)| parent.height + 1);
         let prev_side_hash = parent.as_ref().map(|(hash, _)| *hash);
         let main_blocks = self
             .get_main_blocks(
@@ -1021,10 +1025,10 @@ impl Chain {
                 .map(|parent| parent.main_ref)
         };
         let mut header = Header {
-            height,
             prev_side_hash,
             main_ref,
-            time,
+            // Enough until 2106
+            time: u32::try_from(time).unwrap_or(u32::MAX),
             bits,
             merkle_root: body.compute_merkle_root(),
             orchard_root: crate::types::orchard::Anchor::empty_tree(),

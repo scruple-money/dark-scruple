@@ -88,6 +88,7 @@ pub mod node {
 
         #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
         pub struct BlockVerbose {
+            pub height: u32,
             pub header: Header,
             pub aux_proof: AuxProof,
             pub body: BodyVerbose,

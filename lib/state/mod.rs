@@ -27,7 +27,7 @@ pub use error::{
     Error, InvalidAnchor, InvalidBlock, InvalidBundle, InvalidTransaction,
 };
 mod orchard;
-pub use orchard::Orchard;
+pub use orchard::{FRONTIER_INTERVAL, Orchard};
 
 #[cfg(test)]
 mod tests;
@@ -64,12 +64,23 @@ fn is_paid_by(pending: &PendingWithdrawal, payout: &Payout) -> bool {
         && pending.withdrawal.payout == payout.value
 }
 
-/// What it takes to restore the state before a block
+fn append(
+    frontier: &mut types_orchard::Frontier,
+    cmx: &types_orchard::ExtractedNoteCommitment,
+) -> Result<(), Error> {
+    if frontier.append(cmx) {
+        Ok(())
+    } else {
+        Err(InvalidBlock::NoteCommitmentTreeFull.into())
+    }
+}
+
+/// What it takes to restore the state before a block, except for the frontier
+/// of the note commitment tree. See [`State::restore_frontier`].
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Undo {
     bundle_end: u64,
     effects: BlockEffects,
-    frontier: types_orchard::Frontier,
     next_withdrawal: u64,
     pool_value: Amount,
     /// Position in the queue for each settled withdrawal
@@ -166,24 +177,78 @@ impl State {
         Ok(self.height_to_hash.try_get(rotxn, &height)?)
     }
 
-    pub fn is_active(
-        &self,
-        rotxn: &RoTxn,
-        header: &Header,
-        block_hash: BlockHash,
-    ) -> Result<bool, Error> {
-        Ok(self.try_get_block_hash(rotxn, header.height)? == Some(block_hash))
-    }
-
     pub fn get_pool_value(&self, rotxn: &RoTxn) -> Result<Amount, Error> {
         Ok(self.pool_value.try_get(rotxn, &())?.unwrap_or(Amount::ZERO))
     }
 
+    /// Frontier of the note commitment tree after the tip
     pub fn get_frontier(
         &self,
         rotxn: &RoTxn,
     ) -> Result<types_orchard::Frontier, Error> {
-        Ok(self.orchard.frontier().get(rotxn, &())?)
+        match self.try_get_tip(rotxn)? {
+            None => Ok(types_orchard::Frontier::empty()),
+            Some((height, _)) => self
+                .orchard
+                .try_get_frontier_at(rotxn, height)?
+                .ok_or(Error::NoFrontier(height)),
+        }
+    }
+
+    /// Frontier of the note commitment tree after the active block at the
+    /// specified height, if it was kept, which it is at multiples of
+    /// [`FRONTIER_INTERVAL`]. A wallet can start there without the blocks
+    /// before.
+    pub fn try_get_frontier_at(
+        &self,
+        rotxn: &RoTxn,
+        height: u32,
+    ) -> Result<Option<types_orchard::Frontier>, Error> {
+        self.orchard.try_get_frontier_at(rotxn, height)
+    }
+
+    /// Compute the frontier after the tip, by appending the notes of every
+    /// block since the last frontier that was kept. This is needed after
+    /// disconnecting blocks. `get_body` returns the bodies of active blocks.
+    pub fn restore_frontier<E>(
+        &self,
+        rwtxn: &mut RwTxn,
+        get_body: impl Fn(&RoTxn, BlockHash) -> Result<Body, E>,
+    ) -> Result<(), E>
+    where
+        E: From<Error>,
+    {
+        let Some((tip, _)) = self.try_get_tip(rwtxn)? else {
+            return Ok(());
+        };
+        if self.orchard.try_get_frontier_at(rwtxn, tip)?.is_some() {
+            return Ok(());
+        }
+        let start = tip - tip % FRONTIER_INTERVAL;
+        let mut frontier = self
+            .orchard
+            .try_get_frontier_at(rwtxn, start)?
+            .ok_or(Error::NoFrontier(start))?;
+        for height in start + 1..=tip {
+            let block_hash = self
+                .height_to_hash
+                .get(rwtxn, &height)
+                .map_err(Error::from)?;
+            let undo =
+                self.undo.get(rwtxn, &block_hash).map_err(Error::from)?;
+            for deposit in &undo.effects.deposits {
+                if let Some(note) = deposit.note() {
+                    append(&mut frontier, &note.cmx())?;
+                }
+            }
+            for bundle in get_body(rwtxn, block_hash)?.bundles() {
+                for cmx in bundle.extracted_note_commitments() {
+                    append(&mut frontier, cmx)?;
+                }
+            }
+        }
+        self.orchard.put_frontier(rwtxn, tip, &frontier)?;
+        Ok(())
     }
 
     /// Withdrawals that scruple has not paid yet, oldest first
@@ -427,9 +492,7 @@ impl State {
             self.orchard.put_nullifier(rwtxn, nullifier)?;
         }
         for cmx in bundle.extracted_note_commitments() {
-            if !frontier.append(cmx) {
-                return Err(InvalidBlock::NoteCommitmentTreeFull.into());
-            }
+            append(frontier, cmx)?;
         }
         Ok(())
     }
@@ -450,7 +513,6 @@ impl State {
         let mut undo = Undo {
             bundle_end: self.get_bundle_end(rwtxn)?,
             effects: BlockEffects::default(),
-            frontier: frontier.clone(),
             next_withdrawal,
             pool_value,
             settled_positions: Vec::new(),
@@ -478,9 +540,7 @@ impl State {
                 let Some(note) = credited.note() else {
                     continue;
                 };
-                if !frontier.append(&note.cmx()) {
-                    return Err(InvalidBlock::NoteCommitmentTreeFull.into());
-                }
+                append(&mut frontier, &note.cmx())?;
                 pool_value = pool_value
                     .checked_add(deposit.value)
                     .ok_or(InvalidBlock::from(AmountOverflowError))?;
@@ -604,13 +664,13 @@ impl State {
                 header.prev_side_hash.unwrap_or_default().0,
             ));
         }
-        let (frontier, undo) =
-            self.apply(rwtxn, header.height, body, main_blocks)?;
+        let height = tip.map_or(0, |(height, _)| height + 1);
+        let (frontier, undo) = self.apply(rwtxn, height, body, main_blocks)?;
         let root = frontier.root();
         if types_orchard::Anchor::from(root) != header.orchard_root {
             return Err(InvalidBlock::OrchardRoot.into());
         }
-        self.orchard.put_frontier(rwtxn, &frontier)?;
+        self.orchard.put_frontier(rwtxn, height, &frontier)?;
         self.orchard.put_historical_root(rwtxn, block_hash, root)?;
         for (idx, transaction) in (0u32..).zip(&body.transactions) {
             self.tx_inclusions.put(
@@ -620,31 +680,30 @@ impl State {
             )?;
         }
         self.undo.put(rwtxn, &block_hash, &undo)?;
-        self.height_to_hash
-            .put(rwtxn, &header.height, &block_hash)?;
+        self.height_to_hash.put(rwtxn, &height, &block_hash)?;
         Ok(())
     }
 
-    /// Disconnect the tip
+    /// Disconnect the tip. No block can be connected after that before calling
+    /// [`State::restore_frontier`].
     pub fn disconnect_tip(
         &self,
         rwtxn: &mut RwTxn,
         block_hash: BlockHash,
-        header: &Header,
         body: &Body,
     ) -> Result<(), Error> {
-        if self.try_get_tip(rwtxn)? != Some((header.height, block_hash)) {
-            return Err(Error::NotTip(block_hash.0));
-        }
+        let height = match self.try_get_tip(rwtxn)? {
+            Some((height, tip)) if tip == block_hash => height,
+            _ => return Err(Error::NotTip(block_hash.0)),
+        };
         let Undo {
             bundle_end,
             effects,
-            frontier,
             next_withdrawal,
             pool_value,
             settled_positions,
         } = self.undo.get(rwtxn, &block_hash)?;
-        self.height_to_hash.delete(rwtxn, &header.height)?;
+        self.height_to_hash.delete(rwtxn, &height)?;
         self.undo.delete(rwtxn, &block_hash)?;
         for transaction in &body.transactions {
             self.tx_inclusions.delete(rwtxn, &transaction.txid())?;
@@ -655,7 +714,7 @@ impl State {
             }
         }
         self.orchard.delete_historical_root(rwtxn, block_hash)?;
-        self.orchard.put_frontier(rwtxn, &frontier)?;
+        self.orchard.delete_frontier(rwtxn, height)?;
         // Withdrawals that the block added are at the end of the queue
         while let Some((position, _)) = self.pending_withdrawals.last(rwtxn)?
             && position >= next_withdrawal

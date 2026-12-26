@@ -3,6 +3,7 @@
 
 use fallible_iterator::FallibleIterator as _;
 use heed::types::{SerdeBincode, Unit};
+use serde::{Deserialize, Serialize};
 use sneed::{DatabaseUnique, RoTxn, RwTxn, UnitKey};
 
 use crate::{
@@ -17,6 +18,15 @@ use crate::{
 pub mod error;
 pub use error::Error;
 
+/// What can be computed from a header and its ancestors, without which it would
+/// take all of them to find out
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+struct Position {
+    height: u32,
+    /// Work of the block and all of its ancestors
+    total_work: Work,
+}
+
 #[derive(Clone)]
 pub struct Archive {
     aux_proofs: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<AuxProof>>,
@@ -29,8 +39,7 @@ pub struct Archive {
     leaves: DatabaseUnique<SerdeBincode<BlockHash>, Unit>,
     main_blocks:
         DatabaseUnique<SerdeBincode<MainBlockHash>, SerdeBincode<MainBlock>>,
-    /// Work of a block and all of its ancestors
-    total_work: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Work>>,
+    positions: DatabaseUnique<SerdeBincode<BlockHash>, SerdeBincode<Position>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
 }
 
@@ -67,7 +76,7 @@ impl Archive {
                 &mut rwtxn,
                 "main_blocks",
             )?,
-            total_work: DatabaseUnique::create(env, &mut rwtxn, "total_work")?,
+            positions: DatabaseUnique::create(env, &mut rwtxn, "positions")?,
             _version: version,
         };
         rwtxn.commit()?;
@@ -140,10 +149,33 @@ impl Archive {
         match block_hash {
             None => Ok(Work::default()),
             Some(block_hash) => self
-                .total_work
+                .positions
                 .try_get(rotxn, &block_hash)?
+                .map(|position| position.total_work)
                 .ok_or(Error::NoHeader(block_hash)),
         }
+    }
+
+    /// Height of a block, whether or not it is active. `None` if it is
+    /// unknown.
+    pub fn try_get_height(
+        &self,
+        rotxn: &RoTxn,
+        block_hash: BlockHash,
+    ) -> Result<Option<u32>, Error> {
+        Ok(self
+            .positions
+            .try_get(rotxn, &block_hash)?
+            .map(|position| position.height))
+    }
+
+    pub fn get_height(
+        &self,
+        rotxn: &RoTxn,
+        block_hash: BlockHash,
+    ) -> Result<u32, Error> {
+        self.try_get_height(rotxn, block_hash)?
+            .ok_or(Error::NoHeader(block_hash))
     }
 
     pub fn is_invalid(
@@ -172,7 +204,7 @@ impl Archive {
             && times.len() < consensus::MEDIAN_TIME_WINDOW
         {
             let header = self.get_header(rotxn, block_hash)?;
-            times.push(header.time);
+            times.push(u64::from(header.time));
             cursor = header.prev_side_hash;
         }
         Ok(consensus::median_time_past(times))
@@ -190,7 +222,7 @@ impl Archive {
             && window.len() < consensus::TARGET_WINDOW
         {
             let header = self.get_header(rotxn, block_hash)?;
-            window.push((header.time, header.bits));
+            window.push((u64::from(header.time), header.bits));
             cursor = header.prev_side_hash;
         }
         window.reverse();
@@ -212,6 +244,10 @@ impl Archive {
         if self.contains(rwtxn, block_hash)? {
             return Ok(());
         }
+        let height = match header.prev_side_hash {
+            None => 0,
+            Some(parent) => self.get_height(rwtxn, parent)? + 1,
+        };
         let total_work = self
             .get_total_work(rwtxn, header.prev_side_hash)?
             .add_block(header.bits)
@@ -219,7 +255,8 @@ impl Archive {
         self.headers.put(rwtxn, &block_hash, header)?;
         self.aux_proofs.put(rwtxn, &block_hash, aux_proof)?;
         self.bodies.put(rwtxn, &block_hash, body)?;
-        self.total_work.put(rwtxn, &block_hash, &total_work)?;
+        let position = Position { height, total_work };
+        self.positions.put(rwtxn, &block_hash, &position)?;
         if let Some(parent) = &header.prev_side_hash {
             self.leaves.delete(rwtxn, parent)?;
         }
@@ -246,6 +283,7 @@ impl Archive {
         let Some(header) = self.try_get_header(rwtxn, block_hash)? else {
             return self.put_invalid(rwtxn, block_hash);
         };
+        let height = self.get_height(rwtxn, block_hash)?;
         // Every descendant is an ancestor of a leaf
         let mut invalid = std::collections::HashSet::from([block_hash]);
         for leaf in self.leaves(rwtxn)? {
@@ -254,13 +292,12 @@ impl Archive {
             while let Some(hash) = cursor
                 && hash != block_hash
             {
-                let ancestor = self.get_header(rwtxn, hash)?;
-                if ancestor.height <= header.height {
+                if self.get_height(rwtxn, hash)? <= height {
                     branch.clear();
                     break;
                 }
                 branch.push(hash);
-                cursor = ancestor.prev_side_hash;
+                cursor = self.get_header(rwtxn, hash)?.prev_side_hash;
             }
             invalid.extend(branch);
         }
@@ -268,7 +305,7 @@ impl Archive {
             self.headers.delete(rwtxn, block_hash)?;
             self.aux_proofs.delete(rwtxn, block_hash)?;
             self.bodies.delete(rwtxn, block_hash)?;
-            self.total_work.delete(rwtxn, block_hash)?;
+            self.positions.delete(rwtxn, block_hash)?;
             self.leaves.delete(rwtxn, block_hash)?;
             self.put_invalid(rwtxn, *block_hash)?;
         }

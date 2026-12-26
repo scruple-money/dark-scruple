@@ -251,7 +251,7 @@ impl MainChain {
         let tip = || {
             Some(Tip {
                 main_ref: MainRef {
-                    height: header["height"].as_u64()?,
+                    height: header["height"].as_u64()?.try_into().ok()?,
                     hash: parse_hash(&header["hash"])?.into(),
                 },
                 timestamp: header["timestamp"].as_u64()?,
@@ -283,7 +283,7 @@ impl MainChain {
     }
 
     pub fn is_active(&self, main_ref: MainRef) -> Result<bool, Error> {
-        Ok(self.active_hash(main_ref.height)? == Some(main_ref.hash))
+        Ok(self.active_hash(main_ref.height.into())? == Some(main_ref.hash))
     }
 
     /// The RandomX seed for scruple blocks at the specified height.

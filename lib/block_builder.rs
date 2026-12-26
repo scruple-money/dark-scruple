@@ -13,7 +13,7 @@ use crate::{
 
 /// Number of scruple blocks that must follow the scruple block that we refer
 /// to, so that short scruple reorgs do not disconnect our blocks
-const MAIN_REF_CONFIRMATIONS: u64 = 2;
+const MAIN_REF_CONFIRMATIONS: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -86,7 +86,6 @@ impl BlockBuilder {
         candidate: &Candidate,
     ) -> Result<Coinbase, Error> {
         let Candidate {
-            height,
             prev_side_hash,
             fees,
             ..
@@ -109,7 +108,7 @@ impl BlockBuilder {
         let (bundle, _metadata) =
             builder.build(&mut rng)?.expect("the bundle has an output");
         let bundle = bundle.create_proof(&mut rng)?;
-        let sighash = Coinbase::sighash(height, prev_side_hash, &bundle);
+        let sighash = Coinbase::sighash(prev_side_hash, &bundle);
         let coinbase = Coinbase {
             orchard_bundle: Some(bundle.apply_signatures(
                 &mut rng,

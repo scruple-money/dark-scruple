@@ -26,7 +26,7 @@ use crate::{
     ToSchema,
 )]
 pub struct MainRef {
-    pub height: u64,
+    pub height: u32,
     pub hash: MainBlockHash,
 }
 
@@ -41,14 +41,13 @@ pub struct MainRef {
     ToSchema,
 )]
 pub struct Header {
-    pub height: u32,
     pub prev_side_hash: Option<BlockHash>,
     /// The scruple block that this block's deposits and settled withdrawals
     /// are read up to
     pub main_ref: MainRef,
     /// When the block was built, according to its miner. It must be later than
     /// the median of its ancestors' times, and not too far in the future.
-    pub time: u64,
+    pub time: u32,
     /// Proof-of-work target, in compact form
     pub bits: u32,
     pub merkle_root: MerkleRoot,
@@ -62,7 +61,7 @@ impl Header {
     /// which does not exist yet, so it must not be used to refer to a block.
     /// See [`Header::block_hash`].
     pub fn hash(&self) -> HeaderHash {
-        const DOMAIN: &[u8] = b"dark-scruple-header-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-header-v2";
         hashes::hash(&(DOMAIN, self)).into()
     }
 
@@ -98,17 +97,15 @@ impl Coinbase {
     /// The message signed by a coinbase bundle's signatures.
     /// Covering the parent block keeps a coinbase from being reused.
     pub fn sighash<Auth>(
-        height: u32,
         prev_side_hash: Option<BlockHash>,
         bundle: &orchard::Bundle<Auth>,
     ) -> Hash
     where
         Auth: orchard::BundleAuthorization,
     {
-        const DOMAIN: &[u8] = b"dark-scruple-coinbase-v1";
+        const DOMAIN: &[u8] = b"dark-scruple-coinbase-v2";
         hashes::hash(&(
             DOMAIN,
-            height,
             prev_side_hash,
             orchard::BorshSerializeWithoutAuth::wrap_ref(bundle),
         ))
