@@ -399,3 +399,65 @@ fn light_wallets_are_served() {
     assert!(!last.coinbase.is_empty() && !blocks[0].pegged.is_empty());
     server.abort();
 }
+
+#[test]
+fn explorer_follows_the_chain() {
+    let network = Network::new();
+    let mut alice = network.start(1, None);
+    let listener = network
+        .runtime
+        .block_on(tokio::net::TcpListener::bind("localhost:0"))
+        .unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let server = network
+        .runtime
+        .spawn(crate::explorer::run(alice.node.clone(), listener));
+    let get = |path: &str| {
+        ureq::get(&format!("{url}{path}"))
+            .call()
+            .map(|response| response.into_string().unwrap())
+            .map_err(|err| err.into_response().unwrap().status())
+    };
+    assert!(get("/").unwrap().contains("no blocks yet"));
+    assert_eq!(get("/block/0"), Err(404));
+
+    let updates = ureq::get(&format!("{url}/updates"))
+        .timeout(Duration::from_secs(60))
+        .call()
+        .unwrap();
+    let mut updates =
+        std::io::BufRead::lines(std::io::BufReader::new(updates.into_reader()));
+    let mut wait_for_update = |text: &str| {
+        let is_found = updates.any(|line| {
+            let line = line.unwrap();
+            line.starts_with("data: elements <main id=\"live\">")
+                && line.contains(text)
+        });
+        assert!(is_found);
+    };
+    wait_for_update("no blocks yet");
+    network.scruple.add_events(SLOT, &alice.deposit(100_000));
+    let hash = network.mine(&mut alice).to_string();
+    wait_for_update(&hash);
+
+    let txid = alice.send(None, None).txid().to_string();
+    wait_for_update(&txid);
+    assert!(get(&format!("/tx/{txid}")).unwrap().contains("unconfirmed"));
+    let last = network.mine(&mut alice).to_string();
+    wait_for_update(&last);
+
+    assert!(get("/").unwrap().contains(&last));
+    assert!(get("/blocks?from=0").unwrap().contains(&hash));
+    assert!(get("/block/0").unwrap().contains("deposit address"));
+    let block = get(&format!("/block/{last}")).unwrap();
+    assert!(block.contains(&hash) && block.contains(&txid));
+    assert!(get(&format!("/tx/{txid}")).unwrap().contains(&last));
+    for (query, title) in
+        [("1", "block 1"), (&last, "block 1"), (&txid, "transaction")]
+    {
+        let page = get(&format!("/search?q={query}")).unwrap();
+        assert!(page.contains(&format!("<title>{title} -")));
+    }
+    assert_eq!(get("/search?q=<script>"), Err(404));
+    server.abort();
+}

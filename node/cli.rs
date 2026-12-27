@@ -18,6 +18,8 @@ use scruple::params::NetworkParams;
 pub struct Config {
     pub add_peers: HashSet<dark_scruple::types::net::PeerAddress>,
     pub datadir: PathBuf,
+    /// Where to serve the block explorer, if at all
+    pub explorer_server: Option<String>,
     /// If None, logging to file should be disabled.
     pub log_dir: Option<PathBuf>,
     pub log_level: tracing::Level,
@@ -39,6 +41,7 @@ impl Config {
         let Self {
             add_peers,
             datadir,
+            explorer_server,
             log_dir,
             log_level,
             log_level_file,
@@ -60,6 +63,7 @@ impl Config {
         tracing::info!(
             %add_peers,
             datadir = %datadir.display(),
+            explorer_server,
             log_dir = log_dir.as_ref().map(|path|
                 tracing::field::display(path.display())
             ),
@@ -170,6 +174,10 @@ pub struct Cli {
     add_peers: Vec<dark_scruple::types::net::PeerAddress>,
     #[command(flatten)]
     datadir: DatadirArg,
+    /// Serve a block explorer over HTTP at this address, for example
+    /// `127.0.0.1:8080`. It can be public.
+    #[arg(long, value_name = "HOST:PORT")]
+    explorer_server: Option<String>,
     /// Directory in which to store log files.
     /// Defaults to `<DATADIR>/logs/v<VERSION>`, where `<DATADIR>` is
     /// dark-scruple's data directory, and `<VERSION>` is the
@@ -274,6 +282,7 @@ impl Cli {
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
             datadir,
+            explorer_server: self.explorer_server,
             log_dir,
             log_level: self.log_level,
             log_level_file: self.log_level_file,

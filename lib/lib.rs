@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod chain;
 pub mod consensus;
 pub mod db;
+pub mod explorer;
 #[cfg(test)]
 mod frost_redpallas;
 pub mod mainchain;

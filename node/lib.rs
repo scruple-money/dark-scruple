@@ -1,6 +1,8 @@
 //! The node, without a wallet or any user interface
 
+use dark_scruple::node::{FatalErrorTx, Node, supervise};
 use mimalloc::MiMalloc;
+use tokio::net::TcpListener;
 
 pub mod app;
 pub mod cli;
@@ -43,12 +45,40 @@ pub fn configure_mimalloc() {
     }
 }
 
+/// Run an HTTP server that uses the node
+fn serve<F, Fut>(
+    app: &App,
+    name: &'static str,
+    addr: String,
+    run: F,
+    fatal_error_tx: &FatalErrorTx,
+) where
+    F: FnOnce(Node, TcpListener) -> Fut + Send + 'static,
+    Fut: Future<Output = std::io::Result<()>> + Send,
+{
+    let node = Node::clone(&app.node);
+    app.runtime.spawn(supervise(
+        name,
+        async move {
+            let listener = TcpListener::bind(&addr).await.map_err(|err| {
+                std::io::Error::new(
+                    err.kind(),
+                    format!("cannot listen on {addr}: {err}"),
+                )
+            })?;
+            tracing::info!("{name}: listening on http://{addr}");
+            run(node, listener).await
+        },
+        fatal_error_tx.clone(),
+    ));
+}
+
 /// Start the node, and its servers.
 /// Any task that stops leaves the node unable to make progress, and is
 /// reported through `fatal_error_tx`.
 pub fn start(
     config: cli::Config,
-    fatal_error_tx: dark_scruple::node::FatalErrorTx,
+    fatal_error_tx: FatalErrorTx,
 ) -> Result<App, app::Error> {
     let app_config = app::Config {
         add_peers: config.add_peers,
@@ -60,23 +90,22 @@ pub fn start(
     };
     App::new(app_config, fatal_error_tx.clone()).inspect(|app| {
         if let Some(addr) = config.wallet_server {
-            let node = dark_scruple::node::Node::clone(&app.node);
-            app.runtime.spawn(dark_scruple::node::supervise(
+            serve(
+                app,
                 "Wallet server",
-                async move {
-                    let listener = tokio::net::TcpListener::bind(&addr)
-                        .await
-                        .map_err(|err| {
-                        std::io::Error::new(
-                            err.kind(),
-                            format!("cannot listen on {addr}: {err}"),
-                        )
-                    })?;
-                    tracing::info!("serving wallets on http://{addr}");
-                    dark_scruple::wallet_server::run(node, listener).await
-                },
-                fatal_error_tx.clone(),
-            ));
+                addr,
+                dark_scruple::wallet_server::run,
+                &fatal_error_tx,
+            );
+        }
+        if let Some(addr) = config.explorer_server {
+            serve(
+                app,
+                "Block explorer",
+                addr,
+                dark_scruple::explorer::run,
+                &fatal_error_tx,
+            );
         }
         // spawn rpc server
         app.runtime.spawn({
