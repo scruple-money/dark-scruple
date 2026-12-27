@@ -197,7 +197,7 @@ async fn blocks(
                     .iter()
                     .map(|tx| tx.actions.len())
                     .sum::<usize>();
-            size += 200 + 32 * block.pegged.len() + 150 * actions;
+            size += 200 + 120 * block.deposits.len() + 150 * actions;
             blocks.push(block);
             if size > MAX_RESPONSE {
                 break;
@@ -225,11 +225,7 @@ fn compact_block(
         prev_hash: header.prev_side_hash,
         time: header.time.into(),
         orchard_root: header.orchard_root,
-        pegged: effects
-            .deposits
-            .iter()
-            .filter_map(|deposit| Some(deposit.note()?.cmx().0.to_bytes()))
-            .collect(),
+        deposits: effects.deposits,
         coinbase: body
             .coinbase
             .orchard_bundle

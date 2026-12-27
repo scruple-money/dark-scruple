@@ -4,8 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     chain::{self, Chain},
-    state::CreditedDeposit,
-    types::{BlockHash, Body, Transaction},
+    types::{BlockHash, Body, CreditedDeposit, Transaction},
 };
 
 /// Blocks in a response stop once there are this many bytes, more or less

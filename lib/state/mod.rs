@@ -14,7 +14,7 @@ use crate::{
     consensus::{MAX_BODY_SIZE, WITHDRAWAL_WINDOW},
     db::{IncompatibleVersion, MIN_DB_VERSION},
     types::{
-        Amount, AmountOverflowError, BlockHash, Body, Deposit, Header,
+        Amount, AmountOverflowError, BlockHash, Body, CreditedDeposit, Header,
         MIN_WITHDRAWAL_PAYOUT, MainBlock, MainBlockHash, Payout,
         PendingWithdrawal, Transaction, Txid, VERSION, Version,
         orchard as types_orchard, program,
@@ -31,22 +31,6 @@ pub use orchard::{FRONTIER_INTERVAL, Orchard};
 
 #[cfg(test)]
 mod tests;
-
-/// A deposit that a block credited
-#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
-pub struct CreditedDeposit {
-    pub main_block: MainBlockHash,
-    /// Position among the scruple block's deposits
-    pub index: u32,
-    pub deposit: Deposit,
-}
-
-impl CreditedDeposit {
-    /// `None` if the deposit cannot be credited to anyone
-    pub fn note(&self) -> Option<types_orchard::Note> {
-        self.deposit.note(self.main_block, self.index)
-    }
-}
 
 /// Effects of a block, other than those that can be read from its body
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

@@ -306,6 +306,22 @@ impl Deposit {
     }
 }
 
+/// A deposit that a block credited
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+pub struct CreditedDeposit {
+    pub main_block: MainBlockHash,
+    /// Position among the scruple block's deposits
+    pub index: u32,
+    pub deposit: Deposit,
+}
+
+impl CreditedDeposit {
+    /// `None` if the deposit cannot be credited to anyone
+    pub fn note(&self) -> Option<Note> {
+        self.deposit.note(self.main_block, self.index)
+    }
+}
+
 /// What the slot of this chain paid to the receiver of a peg-out. Bonds and the
 /// payouts of other slots are not included.
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -13,12 +13,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use zcash_note_encryption::EphemeralKeyBytes;
 
 use crate::{
-    Amount, BlockHash, Transaction, Txid,
+    Amount, BlockHash, CreditedDeposit, Transaction, Txid,
     orchard::{self as types_orchard, Anchor, Frontier},
 };
 
 /// Changes whenever old wallets can no longer talk to the node
-pub const API_VERSION: u32 = 4;
+pub const API_VERSION: u32 = 5;
 
 /// Most blocks in a response to `/v1/blocks`
 pub const MAX_BLOCKS: u32 = 1000;
@@ -144,7 +144,7 @@ impl CompactTx {
     }
 }
 
-/// Notes are appended to the tree in this order: pegged, coinbase, transactions
+/// Notes are appended to the tree in this order: deposits, coinbase, transactions
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct CompactBlock {
     pub height: u32,
@@ -153,9 +153,8 @@ pub struct CompactBlock {
     pub time: u64,
     /// Root of the note commitment tree after this block
     pub orchard_root: Anchor,
-    /// Commitments of notes that came from scruple. Wallets do not look for
-    /// their own ones there, but the tree cannot be computed without them.
-    pub pegged: Vec<[u8; 32]>,
+    /// Only those that have a note
+    pub deposits: Vec<CreditedDeposit>,
     pub coinbase: Vec<CompactAction>,
     pub transactions: Vec<CompactTx>,
 }

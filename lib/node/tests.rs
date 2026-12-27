@@ -6,7 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use orchard::note::ExtractedNoteCommitment;
 use temp_dir::TempDir;
 
 use super::{Config, FatalErrorTx, Node};
@@ -380,9 +379,8 @@ fn light_wallets_are_served() {
         let actions = block.transactions.iter().flat_map(|tx| &tx.actions);
         let actions = block.coinbase.iter().chain(actions);
         let cmxs = actions.map(|action| action.parse().unwrap().cmx());
-        for pegged in &block.pegged {
-            let cmx = ExtractedNoteCommitment::from_bytes(pegged).unwrap();
-            assert!(frontier.append(&cmx.into()));
+        for deposit in &block.deposits {
+            assert!(frontier.append(&deposit.note().unwrap().cmx()));
         }
         for cmx in cmxs {
             assert!(frontier.append(&cmx.into()));
@@ -394,7 +392,7 @@ fn light_wallets_are_served() {
     assert_eq!(last.height as usize + 1, blocks.len());
     assert_eq!(last.transactions[0].txid, transaction.txid());
     assert_eq!(last.transactions[0].fee, Amount::from_grains(FEE));
-    assert!(!last.coinbase.is_empty() && !blocks[0].pegged.is_empty());
+    assert!(!last.coinbase.is_empty() && !blocks[0].deposits.is_empty());
     server.abort();
 }
 

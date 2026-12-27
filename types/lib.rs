@@ -21,8 +21,8 @@ pub use hashes::{
 pub mod light;
 mod main_block;
 pub use main_block::{
-    Deposit, DepositAddress, MainBlock, ParseScrupleAddressError, Payout,
-    PendingWithdrawal, ScrupleAddress,
+    CreditedDeposit, Deposit, DepositAddress, MainBlock,
+    ParseScrupleAddressError, Payout, PendingWithdrawal, ScrupleAddress,
 };
 pub mod net;
 pub mod orchard;
