@@ -1,7 +1,6 @@
 use thiserror::Error;
 
 use crate::{
-    chain,
     db::{self, IncompatibleVersion},
     types::{AmountOverflowError, BlockHash, Txid, orchard},
 };
@@ -10,8 +9,6 @@ use crate::{
 pub enum Error {
     #[error(transparent)]
     AmountOverflow(#[from] AmountOverflowError),
-    #[error("failed to read the blockchain")]
-    Chain(#[source] Box<chain::Error>),
     #[error("Error creating orchard note commitments DBs")]
     CreateOrchardNoteCommitmentsDb(#[from] orchard::CreateShardTreeDbError),
     #[error(transparent)]
@@ -20,9 +17,7 @@ pub enum Error {
     IncompatibleVersion(#[from] IncompatibleVersion),
     #[error("io error")]
     Io(#[from] std::io::Error),
-    #[error(
-        "wallet does not have a seed (set with RPC `set-seed-from-mnemonic`)"
-    )]
+    #[error("wallet does not have a seed (set with `set-seed-from-mnemonic`)")]
     NoSeed,
     #[error("not enough funds")]
     NotEnoughFunds,
@@ -40,6 +35,8 @@ pub enum Error {
     OrchardShardTreeTruncate { checkpoint: Option<BlockHash> },
     #[error("Orchard ShardTreeStore error")]
     OrchardShardTreeStore(#[from] orchard::ShardTreeStoreError),
+    #[error("the node credited a deposit that does not have a note")]
+    InvalidDeposit,
     #[error("invalid full viewing key")]
     InvalidFullViewingKey,
     #[error("cannot prepare a transaction for external signing")]
@@ -52,6 +49,8 @@ pub enum Error {
     NotOurs(Txid),
     #[error("seed has already been set")]
     SeedAlreadyExists,
+    #[error("failed to read the blockchain")]
+    Source(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error("too many addresses")]
     TooManyAddresses,
     #[error("zip32 error")]
@@ -59,21 +58,3 @@ pub enum Error {
 }
 
 db::impl_from_db_errors!(Error);
-
-impl<E> From<E> for Error
-where
-    chain::Error: From<E>,
-    E: ChainError,
-{
-    fn from(err: E) -> Self {
-        Self::Chain(Box::new(err.into()))
-    }
-}
-
-/// Errors of the node, as opposed to those of the wallet's own database
-pub trait ChainError {}
-
-impl ChainError for chain::Error {}
-impl ChainError for crate::archive::Error {}
-impl ChainError for crate::mempool::Error {}
-impl ChainError for crate::state::Error {}

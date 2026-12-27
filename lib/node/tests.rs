@@ -81,7 +81,10 @@ impl Network {
         let wallet = Wallet::new(&dir.child("wallet")).unwrap();
         wallet.set_seed(&[seed; 64]).unwrap();
         TestNode {
-            builder: BlockBuilder::new(node.chain().clone(), wallet.clone()),
+            builder: BlockBuilder::new(
+                node.chain().clone(),
+                wallet.get_internal_address().unwrap(),
+            ),
             node,
             wallet,
             addr,

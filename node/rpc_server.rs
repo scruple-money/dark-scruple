@@ -4,17 +4,17 @@ use dark_scruple::{
     chain,
     types::{
         Amount, Block, BlockHash, DepositAddress, MainBlockHash,
-        PendingWithdrawal, ScrupleAddress, ShieldedAddress, Transaction, Txid,
-        Withdrawal,
+        PendingWithdrawal, ScrupleAddress, Transaction, Txid, Withdrawal,
+        light,
         net::{Peer, PeerAddress},
-        wallet::{Balance, ScrupleOutput},
+        wallet::ScrupleOutput,
     },
-    wallet::{self, Payment},
+    wallet::Source,
 };
 use dark_scruple_app_rpc_api::{self as rpc_api, typewit::const_marker::Bool};
 use jsonrpsee::{
     core::{RpcResult, async_trait, middleware::RpcServiceBuilder},
-    server::Server,
+    server::{RpcModule, Server, ServerConfig},
     types::ErrorObject,
 };
 use tower_http::{
@@ -45,19 +45,6 @@ pub struct RpcServerImpl<const ENABLE_PRIVATE_API: bool> {
     app: App,
 }
 
-pub struct PrivateOnlyRpcServerImpl;
-
-#[async_trait]
-impl rpc_api::open_api::RpcServer for PrivateOnlyRpcServerImpl {
-    async fn openapi_schema(&self) -> RpcResult<utoipa::openapi::OpenApi> {
-        use utoipa::OpenApi as _;
-        let mut res = rpc_api::open_api::RpcDoc::openapi();
-        res.merge(rpc_api::node::PrivateRpcDoc::openapi());
-        res.merge(rpc_api::wallet::RpcDoc::openapi());
-        Ok(res)
-    }
-}
-
 #[async_trait]
 impl rpc_api::open_api::RpcServer for RpcServerImpl<false> {
     async fn openapi_schema(&self) -> RpcResult<utoipa::openapi::OpenApi> {
@@ -75,7 +62,6 @@ impl rpc_api::open_api::RpcServer for RpcServerImpl<true> {
         let mut res = rpc_api::open_api::RpcDoc::openapi();
         res.merge(rpc_api::node::PrivateRpcDoc::openapi());
         res.merge(rpc_api::node::RpcDoc::openapi());
-        res.merge(rpc_api::wallet::RpcDoc::openapi());
         Ok(res)
     }
 }
@@ -108,6 +94,17 @@ impl<const ENABLE_PRIVATE_API: bool> RpcServerImpl<ENABLE_PRIVATE_API> {
 
 #[async_trait]
 impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
+    async fn announce_scruple_output(
+        &self,
+        fake_keys: Vec<String>,
+        refund_key: Option<String>,
+    ) -> RpcResult<String> {
+        self.blocking(move |app| {
+            app.announce_output(&fake_keys, refund_key.as_deref())
+        })
+        .await
+    }
+
     async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()> {
         let resolved_addr = dark_scruple::net::resolve_peer_address(
             self.app.node.dns_resolver(),
@@ -215,6 +212,25 @@ impl<const ENABLE_PRIVATE_API: bool>
 impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     for RpcServerImpl<ENABLE_PRIVATE_API>
 {
+    async fn create_deposit_output(
+        &self,
+        address: DepositAddress,
+        refund_key: Option<String>,
+    ) -> RpcResult<ScrupleOutput> {
+        self.blocking(move |app| {
+            app.deposit_output(address, refund_key.as_deref())
+        })
+        .await
+    }
+
+    async fn create_proposal_output(
+        &self,
+        refund_key: Option<String>,
+    ) -> RpcResult<Option<ScrupleOutput>> {
+        self.blocking(move |app| app.proposal_output(refund_key.as_deref()))
+            .await
+    }
+
     async fn get_best_mainchain_block_hash(&self) -> RpcResult<MainBlockHash> {
         self.blocking(|app| app.node.chain().main_chain().tip())
             .await
@@ -237,6 +253,18 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             .state()
             .try_get_block_hash(&rotxn, height)
             .map_err(custom_err)
+    }
+
+    async fn get_info(&self) -> RpcResult<rpc_api::node::NodeInfo> {
+        let main_chain = self.app.node.chain().main_chain();
+        Ok(rpc_api::node::NodeInfo {
+            network: main_chain.network().to_owned(),
+            slot: main_chain.slot(),
+        })
+    }
+
+    async fn get_mempool(&self) -> RpcResult<Vec<Transaction>> {
+        self.blocking(|app| Source::mempool(app.node.chain())).await
     }
 
     async fn get_transaction(
@@ -269,6 +297,12 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
             tx,
             block_hash: None,
         }))
+    }
+
+    async fn get_wallet_blocks(&self, from_height: u32) -> RpcResult<String> {
+        self.blocking(move |app| app.node.chain().blocks(from_height))
+            .await
+            .map(|blocks| const_hex::encode(light::encode(&blocks)))
     }
 
     async fn getblockcount(&self) -> RpcResult<u32> {
@@ -325,193 +359,6 @@ impl<const ENABLE_PRIVATE_API: bool> rpc_api::node::RpcServer
     }
 }
 
-fn wallet_note(
-    address: ShieldedAddress,
-    value: Amount,
-    height: Option<u32>,
-    origin: wallet::NoteOrigin,
-) -> rpc_api::wallet::WalletNote {
-    use rpc_api::wallet::NoteOrigin;
-    let (address, origin, txid) = match origin {
-        wallet::NoteOrigin::Coinbase(_) => {
-            (Some(address), NoteOrigin::Coinbase, None)
-        }
-        wallet::NoteOrigin::Deposit(_) => (None, NoteOrigin::Deposit, None),
-        wallet::NoteOrigin::Transaction(txid) => {
-            (Some(address), NoteOrigin::Transaction, Some(txid))
-        }
-    };
-    rpc_api::wallet::WalletNote {
-        address,
-        height,
-        origin,
-        txid,
-        value_grains: value.to_grains(),
-    }
-}
-
-#[async_trait]
-impl rpc_api::wallet::RpcServer for RpcServerImpl<true> {
-    async fn announce_scruple_output(
-        &self,
-        fake_keys: Vec<String>,
-        refund_key: Option<String>,
-    ) -> RpcResult<String> {
-        self.blocking(move |app| {
-            app.announce_output(&fake_keys, refund_key.as_deref())
-        })
-        .await
-    }
-
-    async fn balance(&self) -> RpcResult<Balance> {
-        self.app.wallet.get_balance().map_err(custom_err)
-    }
-
-    async fn bump_fee(&self, txid: Txid, fee_grains: u64) -> RpcResult<Txid> {
-        self.blocking(move |app| {
-            app.bump_fee(txid, Amount::from_grains(fee_grains))
-        })
-        .await
-    }
-
-    async fn cancel_transaction(
-        &self,
-        txid: Txid,
-        fee_grains: u64,
-    ) -> RpcResult<Txid> {
-        self.blocking(move |app| {
-            app.cancel_transaction(txid, Amount::from_grains(fee_grains))
-        })
-        .await
-    }
-
-    async fn create_deposit_output(
-        &self,
-        address: DepositAddress,
-        refund_key: Option<String>,
-    ) -> RpcResult<ScrupleOutput> {
-        self.blocking(move |app| {
-            app.deposit_output(address, refund_key.as_deref())
-        })
-        .await
-    }
-
-    async fn create_proposal_output(
-        &self,
-        refund_key: Option<String>,
-    ) -> RpcResult<Option<ScrupleOutput>> {
-        self.blocking(move |app| app.proposal_output(refund_key.as_deref()))
-            .await
-    }
-
-    async fn create_transfer(
-        &self,
-        dest: ShieldedAddress,
-        value_grains: u64,
-        fee_grains: u64,
-    ) -> RpcResult<Txid> {
-        let payment = Payment {
-            address: dest,
-            value: Amount::from_grains(value_grains),
-        };
-        self.blocking(move |app| {
-            app.send(Some(payment), None, Amount::from_grains(fee_grains))
-        })
-        .await
-    }
-
-    async fn create_withdrawal(
-        &self,
-        scruple_address: ScrupleAddress,
-        amount_grains: u64,
-        fee_grains: u64,
-    ) -> RpcResult<Txid> {
-        let withdrawal = Withdrawal {
-            receiver: scruple_address,
-            payout: Amount::from_grains(amount_grains),
-        };
-        self.blocking(move |app| {
-            app.send(None, Some(withdrawal), Amount::from_grains(fee_grains))
-        })
-        .await
-    }
-
-    async fn generate_mnemonic(&self) -> RpcResult<String> {
-        let mnemonic = bip39::Mnemonic::new(
-            bip39::MnemonicType::Words12,
-            bip39::Language::English,
-        );
-        Ok(mnemonic.to_string())
-    }
-
-    async fn get_deposit_addresses(&self) -> RpcResult<Vec<DepositAddress>> {
-        self.app.wallet.get_deposit_addresses().map_err(custom_err)
-    }
-
-    async fn get_new_address(&self) -> RpcResult<ShieldedAddress> {
-        self.app.wallet.get_new_address().map_err(custom_err)
-    }
-
-    async fn get_new_deposit_address(&self) -> RpcResult<DepositAddress> {
-        self.app
-            .wallet
-            .get_new_deposit_address()
-            .map_err(custom_err)
-    }
-
-    async fn get_wallet_addresses(&self) -> RpcResult<Vec<ShieldedAddress>> {
-        self.app.wallet.get_addresses().map_err(custom_err)
-    }
-
-    async fn get_wallet_notes(
-        &self,
-    ) -> RpcResult<Vec<rpc_api::wallet::WalletNote>> {
-        let notes = self.app.wallet.get_notes().map_err(custom_err)?;
-        Ok(notes
-            .into_iter()
-            .map(|note| {
-                wallet_note(
-                    note.note.recipient(),
-                    note.note.value(),
-                    Some(note.height),
-                    note.origin,
-                )
-            })
-            .collect())
-    }
-
-    async fn get_wallet_notes_unconfirmed(
-        &self,
-    ) -> RpcResult<Vec<rpc_api::wallet::WalletNote>> {
-        let notes = self
-            .app
-            .wallet
-            .get_unconfirmed_notes()
-            .map_err(custom_err)?;
-        Ok(notes
-            .into_iter()
-            .map(|note| {
-                wallet_note(
-                    note.note.recipient(),
-                    note.note.value(),
-                    None,
-                    wallet::NoteOrigin::Transaction(note.txid),
-                )
-            })
-            .collect())
-    }
-
-    async fn set_mining(&self, enabled: bool) -> RpcResult<()> {
-        self.app.set_mining(enabled);
-        Ok(())
-    }
-
-    async fn set_seed_from_mnemonic(&self, mnemonic: String) -> RpcResult<()> {
-        self.blocking(move |app| app.set_seed_from_mnemonic(&mnemonic))
-            .await
-    }
-}
-
 #[derive(Clone, Debug)]
 struct RequestIdMaker;
 
@@ -535,16 +382,41 @@ impl MakeRequestId for RequestIdMaker {
     }
 }
 
-pub struct ServerAddesses {
-    pub _rpc_addr: SocketAddr,
-    pub _private_rpc_addr: SocketAddr,
+fn public_rpc_module<const ENABLE_PRIVATE_API: bool>(
+    server_impl: RpcServerImpl<ENABLE_PRIVATE_API>,
+) -> anyhow::Result<RpcModule<RpcServerImpl<ENABLE_PRIVATE_API>>>
+where
+    RpcServerImpl<ENABLE_PRIVATE_API>: rpc_api::open_api::RpcServer,
+{
+    let mut module =
+        rpc_api::open_api::RpcServer::into_rpc(server_impl.clone());
+    module.merge(rpc_api::node::get_block::untyped::RpcServer::into_rpc(
+        server_impl.clone(),
+    ))?;
+    module.merge(rpc_api::node::RpcServer::into_rpc(server_impl))?;
+    Ok(module)
 }
 
+fn rpc_module(
+    server_impl: RpcServerImpl<true>,
+) -> anyhow::Result<RpcModule<RpcServerImpl<true>>> {
+    let mut module = public_rpc_module(server_impl.clone())?;
+    module.merge(rpc_api::node::PrivateRpcServer::into_rpc(server_impl))?;
+    Ok(module)
+}
+
+fn server_config() -> ServerConfig {
+    ServerConfig::builder()
+        .max_response_body_size(rpc_api::MAX_RESPONSE_SIZE)
+        .build()
+}
+
+/// The private server also answers public requests
 pub async fn run_server(
     app: App,
     private_rpc_addr: SocketAddr,
     rpc_addr: SocketAddr,
-) -> anyhow::Result<ServerAddesses> {
+) -> anyhow::Result<()> {
     const REQUEST_ID_HEADER: &str = "x-request-id";
 
     // Ordering here matters! Order here is from official docs on request IDs tracings
@@ -597,86 +469,34 @@ pub async fn run_server(
     let rpc_middleware = || RpcServiceBuilder::new().rpc_logger(1024);
 
     let server = Server::builder()
+        .set_config(server_config())
         .set_http_middleware(http_middleware())
         .set_rpc_middleware(rpc_middleware())
         .build(rpc_addr)
         .await?;
-    let rpc_server_addr = server.local_addr()?;
-
-    let (_task_handle, server_addrs) = if private_rpc_addr != rpc_addr {
-        let private_rpc_server = Server::builder()
-            .set_http_middleware(http_middleware())
-            .set_rpc_middleware(rpc_middleware())
-            .build(private_rpc_addr)
-            .await?;
-        let private_rpc_server_addr = private_rpc_server.local_addr()?;
-
-        let rpc_server_handle = {
-            let rpc_server_impl = RpcServerImpl::<false> { app: app.clone() };
-            let mut rpc_module =
-                rpc_api::open_api::RpcServer::into_rpc(rpc_server_impl.clone());
-            rpc_module.merge(
-                rpc_api::node::get_block::untyped::RpcServer::into_rpc(
-                    rpc_server_impl.clone(),
-                ),
-            )?;
-            rpc_module
-                .merge(rpc_api::node::RpcServer::into_rpc(rpc_server_impl))?;
-            server.start(rpc_module)
-        };
-        let private_only_rpc_server_handle = {
-            let rpc_server_impl = RpcServerImpl::<true> { app };
-            let mut rpc_module = rpc_api::open_api::RpcServer::into_rpc(
-                PrivateOnlyRpcServerImpl,
-            );
-            rpc_module.merge(
-                rpc_api::node::get_block::untyped::RpcServer::into_rpc(
-                    rpc_server_impl.clone(),
-                ),
-            )?;
-            rpc_module.merge(rpc_api::node::PrivateRpcServer::into_rpc(
-                rpc_server_impl.clone(),
-            ))?;
-            rpc_module
-                .merge(rpc_api::wallet::RpcServer::into_rpc(rpc_server_impl))?;
-            private_rpc_server.start(rpc_module)
-        };
-        let server_addrs = ServerAddesses {
-            _rpc_addr: rpc_server_addr,
-            _private_rpc_addr: private_rpc_server_addr,
-        };
-        let task_handle = tokio::spawn(async {
-            tokio::select! {
-                () = rpc_server_handle.stopped() => (),
-                () = private_only_rpc_server_handle.stopped() => (),
-            }
-        });
-        (task_handle, server_addrs)
-    } else {
-        let rpc_server_impl = RpcServerImpl::<true> { app };
-        let mut rpc_module =
-            rpc_api::open_api::RpcServer::into_rpc(rpc_server_impl.clone());
-        rpc_module.merge(rpc_api::node::PrivateRpcServer::into_rpc(
-            rpc_server_impl.clone(),
-        ))?;
-        rpc_module.merge(
-            rpc_api::node::get_block::untyped::RpcServer::into_rpc(
-                rpc_server_impl.clone(),
-            ),
-        )?;
-        rpc_module.merge(rpc_api::node::RpcServer::into_rpc(
-            rpc_server_impl.clone(),
-        ))?;
-        rpc_module
-            .merge(rpc_api::wallet::RpcServer::into_rpc(rpc_server_impl))?;
-
-        let server_addrs = ServerAddesses {
-            _rpc_addr: rpc_server_addr,
-            _private_rpc_addr: rpc_server_addr,
-        };
-        let handle = server.start(rpc_module);
-        let task_handle = tokio::spawn(handle.stopped());
-        (task_handle, server_addrs)
+    if private_rpc_addr == rpc_addr {
+        let handle = server.start(rpc_module(RpcServerImpl::<true> { app })?);
+        tokio::spawn(handle.stopped());
+        return Ok(());
+    }
+    let private_server = Server::builder()
+        .set_config(server_config())
+        .set_http_middleware(http_middleware())
+        .set_rpc_middleware(rpc_middleware())
+        .build(private_rpc_addr)
+        .await?;
+    let public_module = {
+        let server_impl = RpcServerImpl::<false> { app: app.clone() };
+        public_rpc_module(server_impl)?
     };
-    Ok(server_addrs)
+    let handle = server.start(public_module);
+    let private_handle =
+        private_server.start(rpc_module(RpcServerImpl::<true> { app })?);
+    tokio::spawn(async {
+        tokio::select! {
+            () = handle.stopped() => (),
+            () = private_handle.stopped() => (),
+        }
+    });
+    Ok(())
 }

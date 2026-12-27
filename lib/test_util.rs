@@ -5,15 +5,11 @@ use std::{collections::HashMap, sync::Arc};
 use parking_lot::Mutex;
 use scruple::{
     chain::genesis_block,
-    crypto::parse_address,
-    mergemine::{
-        self, MergeMineCommitment, aux_leaf, aux_root, commitment_address,
-    },
+    mergemine::{self, aux_leaf, aux_root, commitment_address},
     params::{Network, NetworkParams},
     pow::{RandomXEngine, genesis_randomx_seed, hash_meets_target},
     types::{
-        Block as ScrupleBlock, BlockHeader, Output,
-        Transaction as ScrupleTransaction,
+        Block as ScrupleBlock, BlockHeader, Transaction as ScrupleTransaction,
     },
 };
 use serde_json::{Value, json};
@@ -215,39 +211,6 @@ impl FakeScruple {
             .collect()
     }
 
-    fn block_template(&self, params: &Value) -> Value {
-        let tip = self.blocks.lock().tip();
-        let height = tip.height + 1;
-        let (version, hash) =
-            parse_address(params["address"].as_str().unwrap()).unwrap();
-        let reward = Output::new(version, hash, scruple::params::BLOCK_REWARD);
-        let merge_mine = &params["merge_mine"];
-        let commitment = MergeMineCommitment {
-            miner_pk: const_hex::decode_to_array(
-                merge_mine["miner_pk"].as_str().unwrap(),
-            )
-            .unwrap(),
-            aux_root: const_hex::decode_to_array(
-                merge_mine["aux_root"].as_str().unwrap(),
-            )
-            .unwrap(),
-            amount: merge_mine["amount"].as_u64(),
-        };
-        let mut coinbase = ScrupleTransaction::new_coinbase_to(
-            height.into(),
-            version,
-            hash,
-            0,
-        );
-        coinbase.outputs = commitment.coinbase_outputs(&reward);
-        let block = scruple_block(tip.hash, vec![coinbase]);
-        json!({
-            "block_hex": const_hex::encode(block.to_bytes()),
-            "height": height,
-            "seed_hash": const_hex::encode(Self::seed()),
-        })
-    }
-
     fn try_call(&self, method: &str, params: &Value) -> Result<Value, String> {
         let block_hash = |hash: &Value| {
             MainBlockHash(
@@ -282,19 +245,6 @@ impl FakeScruple {
                 blocks.blocks[&hash].clone()
             }
             "drivechain_info" => json!({ "slots": [], "owed": [] }),
-            "get_block_template" => self.block_template(params),
-            "submit_block" => {
-                let block =
-                    const_hex::decode(params["block_hex"].as_str().unwrap())
-                        .unwrap();
-                let block = ScrupleBlock::from_bytes(&block).unwrap();
-                let mut blocks = self.blocks.lock();
-                if block.header.prev_hash != blocks.tip().hash.0 {
-                    return Err("not on top of the tip".to_owned());
-                }
-                blocks.push(block.header.block_hash().into(), Vec::new());
-                json!({})
-            }
             method => panic!("unexpected request: {method}"),
         };
         Ok(result)

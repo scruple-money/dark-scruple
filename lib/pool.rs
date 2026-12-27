@@ -4,7 +4,8 @@
 //! We push the hash of the block that we want to be mined to the pool, which
 //! commits to it in the coinbase of its scruple blocks. If a share of one of
 //! the pool's miners meets our target, then the pool sends us the proof of
-//! work, which completes our block. The fees belong to our wallet.
+//! work, which completes our block. The fees belong to the pool, which shares them with its
+//! miners.
 //!
 //! All that the pool learns about a block is how much it pays in fees and how
 //! many deposits it credits. It does not mine blocks that have neither.
@@ -25,9 +26,8 @@ use thiserror::Error;
 use crate::{
     block_builder::{self, BlockBuilder, BlockTemplate},
     chain::{self, Chain},
-    types::{AuxProof, HeaderHash},
+    types::{AuxProof, HeaderHash, ShieldedAddress},
     util::ErrorChain,
-    wallet::Wallet,
 };
 
 const PROTOCOL: &str = "scruple-mm-hook-v1";
@@ -89,8 +89,8 @@ pub struct Config {
     pub url: url::Url,
     /// Token of our drivechain slot, from the operator of the pool
     pub token: String,
-    /// Vote on withdrawal bundles
-    pub vote: bool,
+    /// Address of the pool, which receives the fees of its blocks
+    pub address: ShieldedAddress,
 }
 
 /// Does not show the token
@@ -99,11 +99,11 @@ impl std::fmt::Debug for Config {
         let Self {
             url,
             token: _,
-            vote,
+            address,
         } = self;
         f.debug_struct("Config")
             .field("url", &url.as_str())
-            .field("vote", vote)
+            .field("address", &address.to_string())
             .finish_non_exhaustive()
     }
 }
@@ -238,11 +238,7 @@ impl Client {
         let deposits = template.deposits;
         // The proof may arrive before the response to the push
         self.pushed.lock().push(hash, template, Instant::now());
-        let votes = if self.config.vote {
-            vec![builder.vote()?]
-        } else {
-            Vec::new()
-        };
+        let votes = vec![builder.vote()?];
         Ok(json!({
             "protocol": PROTOCOL,
             "chain_id": const_hex::encode(self.chain.chain_id()),
@@ -451,19 +447,18 @@ impl Client {
 /// Use a pool until `stop` is set
 pub fn spawn(
     chain: Chain,
-    wallet: Wallet,
     config: Config,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    let builder = BlockBuilder::new(chain.clone(), config.address);
     let client = Arc::new(Client {
-        chain: chain.clone(),
+        chain,
         config,
         http: ureq::Agent::new(),
         pushed: Mutex::new(PushedBlocks::default()),
         refresh: AtomicBool::new(false),
         stop,
     });
-    let builder = BlockBuilder::new(chain, wallet);
     let _push_handle: std::thread::JoinHandle<()> = std::thread::Builder::new()
         .name("pool-work".to_owned())
         .spawn({
@@ -510,13 +505,20 @@ mod tests {
         (template.header.hash(), template)
     }
 
+    fn address() -> ShieldedAddress {
+        TestChain::new()
+            .new_wallet("pool", 9)
+            .get_new_address()
+            .unwrap()
+    }
+
     fn client(test: &TestChain) -> Client {
         Client {
             chain: test.chain.clone(),
             config: Config {
                 url: "http://localhost:1".parse().unwrap(),
                 token: "secret".to_owned(),
-                vote: true,
+                address: address(),
             },
             http: ureq::Agent::new(),
             pushed: Mutex::new(PushedBlocks::default()),
@@ -547,7 +549,7 @@ mod tests {
         let config = Config {
             url: "http://localhost:8334".parse().unwrap(),
             token: "secret".to_owned(),
-            vote: true,
+            address: address(),
         };
         assert!(!format!("{config:?}").contains("secret"));
     }
@@ -558,7 +560,7 @@ mod tests {
         let test = TestChain::new();
         let client = client(&test);
         let wallet = test.new_wallet("wallet", 1);
-        let mut builder = BlockBuilder::new(test.chain.clone(), wallet.clone());
+        let mut builder = BlockBuilder::new(test.chain.clone(), address());
         let mut work = || client.get_work(&mut builder).unwrap();
         let empty = work();
         assert_eq!(empty["reward"], 0);
@@ -592,8 +594,7 @@ mod tests {
     fn proof_completes_a_block() {
         let test = TestChain::new();
         let client = client(&test);
-        let wallet = test.new_wallet("wallet", 1);
-        let mut builder = BlockBuilder::new(test.chain.clone(), wallet);
+        let mut builder = BlockBuilder::new(test.chain.clone(), address());
         let work = client.get_work(&mut builder).unwrap();
         assert_eq!(work["votes"][0]["vote"], "abstain");
         let block_hash = work["block_hash"].as_str().unwrap().to_owned();

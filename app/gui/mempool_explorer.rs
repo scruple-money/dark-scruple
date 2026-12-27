@@ -1,7 +1,8 @@
 use dark_scruple::types::{Amount, Transaction, Txid};
+use dark_scruple_cli_lib::wallet::NodeStatus;
 use eframe::egui;
 
-use crate::app::App;
+use crate::app::{App, format_address};
 
 use super::util::{UiExt as _, show_amount, show_size};
 
@@ -10,14 +11,12 @@ pub struct MemPoolExplorer {
     current: Option<Txid>,
 }
 
-fn get_transactions(app: &App) -> Option<Vec<Transaction>> {
-    let chain = app.node.chain();
-    let rotxn = chain.env().read_txn().ok()?;
-    chain.mempool().take_all(&rotxn).ok()
-}
-
 /// Shows all there is to know about a transaction, which is not much
-fn show_transaction(app: &App, transaction: &Transaction, ui: &mut egui::Ui) {
+fn show_transaction(
+    status: &NodeStatus,
+    transaction: &Transaction,
+    ui: &mut egui::Ui,
+) {
     let fee = transaction.get_fee().unwrap_or(Amount::ZERO);
     let mut rows = vec![
         ("Txid", transaction.txid().to_string()),
@@ -29,12 +28,11 @@ fn show_transaction(app: &App, transaction: &Transaction, ui: &mut egui::Ui) {
         ("Size", show_size(transaction.canonical_size().unwrap_or(0))),
     ];
     if let Some(withdrawal) = &transaction.withdrawal {
-        let main_chain = app.node.chain().main_chain();
         rows.extend([
             ("Withdraws", show_amount(withdrawal.payout)),
             (
                 "To scruple address",
-                main_chain.format_address(&withdrawal.receiver),
+                format_address(status, &withdrawal.receiver),
             ),
         ]);
     }
@@ -51,7 +49,10 @@ impl MemPoolExplorer {
         let Some(app) = app else {
             return;
         };
-        let transactions = get_transactions(app).unwrap_or_default();
+        let Some(status) = app.status() else {
+            return;
+        };
+        let transactions = &status.mempool;
         if transactions.is_empty() {
             ui.heading("No transactions in mempool");
             return;
@@ -65,7 +66,7 @@ impl MemPoolExplorer {
                         ui.monospace(title);
                     }
                     ui.end_row();
-                    for transaction in &transactions {
+                    for transaction in transactions {
                         let txid = transaction.txid();
                         ui.selectable_value(
                             &mut self.current,
@@ -86,7 +87,7 @@ impl MemPoolExplorer {
                 .find(|transaction| Some(transaction.txid()) == self.current)
             {
                 ui.separator();
-                show_transaction(app, transaction, ui);
+                show_transaction(&status, transaction, ui);
             }
         });
     }

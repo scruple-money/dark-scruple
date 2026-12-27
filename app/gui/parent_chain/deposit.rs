@@ -1,4 +1,5 @@
 use dark_scruple::types::wallet::ScrupleOutput;
+use dark_scruple_app_rpc_api::node::{PrivateRpcClient as _, RpcClient as _};
 use eframe::egui::{self, Button};
 
 use crate::{
@@ -32,7 +33,10 @@ impl OutputView {
         {
             let fake_keys = output.fake_keys.clone();
             self.announce.start(app, move |app| {
-                let txid = app.announce_output(&fake_keys, None)?;
+                let node = &app.client.node;
+                let txid = node.wait(
+                    node.client.announce_scruple_output(fake_keys, None),
+                )?;
                 Ok(format!("Announced in scruple transaction {txid}"))
             });
         }
@@ -67,8 +71,11 @@ impl Deposit {
         {
             self.view = OutputView::default();
             self.output.start(app, |app| {
-                let address = app.wallet.get_new_deposit_address()?;
-                Ok(app.deposit_output(address, None)?)
+                let address = app.client.wallet.get_new_deposit_address()?;
+                let node = &app.client.node;
+                let output = node
+                    .wait(node.client.create_deposit_output(address, None))?;
+                Ok(output)
             });
         }
         if let Some(output) = self.output.show(ui) {

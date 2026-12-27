@@ -1,12 +1,13 @@
 use dark_scruple::types::{
-    Amount, PendingWithdrawal, ScrupleAddress, Withdrawal,
-    wallet::ScrupleOutput,
+    Amount, ScrupleAddress, Withdrawal, wallet::ScrupleOutput,
 };
+use dark_scruple_app_rpc_api::node::RpcClient as _;
+use dark_scruple_cli_lib::wallet::NodeStatus;
 use eframe::egui::{self, Button};
 
 use super::deposit::OutputView;
 use crate::{
-    app::App,
+    app::{App, format_address},
     gui::util::{Task, UiExt as _, amount_edit, show_amount},
 };
 
@@ -51,7 +52,7 @@ impl Withdraw {
             self.amount.clear();
             self.withdrawal.start(app, move |app| {
                 let withdrawal = Withdrawal { receiver, payout };
-                let txid = app.send(None, Some(withdrawal), fee)?;
+                let txid = app.client.send(None, Some(withdrawal), fee)?;
                 Ok(format!("Sent transaction {txid}"))
             });
         }
@@ -63,15 +64,15 @@ impl Withdraw {
     fn show_pending(
         &mut self,
         app: &App,
-        pending: &[PendingWithdrawal],
+        status: &NodeStatus,
         ui: &mut egui::Ui,
     ) {
         ui.heading("Pending withdrawals");
+        let pending = &status.pending_withdrawals;
         if pending.is_empty() {
             ui.label("No pending withdrawals");
             return;
         }
-        let main_chain = app.node.chain().main_chain();
         egui::Grid::new("pending").striped(true).show(ui, |ui| {
             for title in ["height", "amount", "scruple address"] {
                 ui.monospace(title);
@@ -81,7 +82,7 @@ impl Withdraw {
                 let Withdrawal { receiver, payout } = &pending.withdrawal;
                 ui.monospace(pending.height.to_string());
                 ui.monospace(show_amount(*payout));
-                ui.monospace(main_chain.format_address(receiver));
+                ui.monospace(format_address(status, receiver));
                 ui.end_row();
             }
         });
@@ -100,8 +101,12 @@ impl Withdraw {
             .clicked()
         {
             self.proposal_view = OutputView::default();
-            self.proposal
-                .start(app, |app| Ok(app.proposal_output(None)?));
+            self.proposal.start(app, |app| {
+                let node = &app.client.node;
+                let output =
+                    node.wait(node.client.create_proposal_output(None))?;
+                Ok(output)
+            });
         }
         match self.proposal.show(ui) {
             Some(Some(output)) => {
@@ -128,14 +133,8 @@ impl Withdraw {
         egui::ScrollArea::vertical().show(ui, |ui| {
             self.show_form(app, ui);
             ui.separator();
-            match app.pending_withdrawals() {
-                Ok(pending) => self.show_pending(app, &pending, ui),
-                Err(err) => {
-                    ui.monospace_selectable_multiline(format!(
-                        "{:#}",
-                        anyhow::Error::from(err)
-                    ));
-                }
+            if let Some(status) = app.status() {
+                self.show_pending(app, &status, ui);
             }
         });
     }

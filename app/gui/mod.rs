@@ -12,9 +12,9 @@ mod coins;
 mod console_logs;
 mod fonts;
 mod mempool_explorer;
-mod miner;
 mod parent_chain;
 mod seed;
+mod tip;
 mod util;
 
 use block_explorer::BlockExplorer;
@@ -64,7 +64,7 @@ impl BottomPanelInitialized {
     fn new(app: App) -> Self {
         let wallet_updated = {
             let rt_guard = app.runtime.enter();
-            let wallet_updated = PromiseStream::from(app.wallet.watch());
+            let wallet_updated = PromiseStream::from(app.client.wallet.watch());
             drop(rt_guard);
             wallet_updated
         };
@@ -100,7 +100,8 @@ impl BottomPanel {
         let rt_guard = initialized.app.runtime.enter();
         match initialized.wallet_updated.poll_next() {
             Some(Poll::Ready(())) => {
-                self.balance = match initialized.app.wallet.get_balance() {
+                self.balance = match initialized.app.client.wallet.get_balance()
+                {
                     Ok(balance) => Some(Some(balance.total)),
                     Err(err) => {
                         let err = anyhow::Error::from(err);
@@ -155,7 +156,7 @@ impl BottomPanel {
 
             ui.add_space(this_target_width);
             ui.separator();
-            miner::show(
+            tip::show(
                 self.initialized
                     .as_ref()
                     .map(|initialized| &initialized.app),
@@ -178,7 +179,6 @@ impl EguiApp {
         app: Option<App>,
         cc: &eframe::CreationContext<'_>,
         logs_capture: LineBuffer,
-        rpc_addr: url::Url,
     ) -> Self {
         // Customize egui here with cc.egui_ctx.set_fonts and cc.egui_ctx.set_visuals.
         // Restore app state using cc.storage (requires the "persistence" feature).
@@ -187,14 +187,10 @@ impl EguiApp {
         cc.egui_ctx.set_fonts(FONT_DEFINITIONS.clone());
         let bottom_panel = BottomPanel::new(app.clone());
         let coins = Coins::new(app.as_ref());
-        let console_logs = ConsoleLogs::new(logs_capture, rpc_addr);
-        let height = app
-            .as_ref()
-            .and_then(|app| app.node.try_get_height().ok().flatten())
-            .unwrap_or(0);
+        let console_logs = ConsoleLogs::new(logs_capture);
         Self {
             app,
-            block_explorer: BlockExplorer::new(height),
+            block_explorer: BlockExplorer::default(),
             bottom_panel,
             coins,
             console_logs,
@@ -210,7 +206,7 @@ impl eframe::App for EguiApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.request_repaint();
         if let Some(app) = self.app.as_ref()
-            && !app.wallet.has_seed().unwrap_or(false)
+            && !app.client.wallet.has_seed().unwrap_or(false)
         {
             egui::CentralPanel::default().show(ui, |ui| {
                 egui::Window::new("Set Seed").show(ui, |ui| {

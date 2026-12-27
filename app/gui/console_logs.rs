@@ -4,6 +4,10 @@ use std::sync::{
 };
 
 use clap::Parser;
+use dark_scruple_cli_lib::{
+    Command, handle_node_command,
+    wallet::{self, WalletClient},
+};
 use eframe::egui::{
     self, Key, KeyboardShortcut, Modifiers, ScrollArea, TextEdit, TextStyle,
     Widget as _,
@@ -23,22 +27,34 @@ const SHIFT_ENTER: KeyboardShortcut = KeyboardShortcut {
 #[command(name(""), no_binary_name(true))]
 pub struct ConsoleCommand {
     #[command(subcommand)]
-    command: dark_scruple_cli_lib::Command,
+    command: Command,
+}
+
+async fn run(client: WalletClient, command: Command) -> anyhow::Result<String> {
+    match command {
+        Command::Node(command) => {
+            handle_node_command(&client.node.client, command).await
+        }
+        Command::Wallet(command) => {
+            tokio::task::spawn_blocking(move || {
+                wallet::handle_command(&client, command)
+            })
+            .await?
+        }
+    }
 }
 
 pub struct ConsoleLogs {
     line_buffer: LineBuffer,
     command_input: String,
-    rpc_addr: url::Url,
     running_command: Arc<AtomicBool>,
 }
 
 impl ConsoleLogs {
-    pub fn new(line_buffer: LineBuffer, rpc_addr: url::Url) -> Self {
+    pub fn new(line_buffer: LineBuffer) -> Self {
         Self {
             line_buffer,
             command_input: String::new(),
-            rpc_addr,
             running_command: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -67,17 +83,12 @@ impl ConsoleLogs {
                 return;
             }
         };
-        let cli = dark_scruple_cli_lib::Cli {
-            rpc_url: self.rpc_addr.clone(),
-            timeout: None,
-            command,
-            verbose: false,
-        };
+        let client = app.client.clone();
         app.runtime.spawn({
             let running_command = self.running_command.clone();
             running_command.store(true, atomic::Ordering::SeqCst);
             async move {
-                if let Err(err) = match cli.run().await {
+                if let Err(err) = match run(client, command).await {
                     Ok(res) => writeln!(line_buffer_writer, "{res}"),
                     Err(err) => writeln!(line_buffer_writer, "{err:#}"),
                 } {

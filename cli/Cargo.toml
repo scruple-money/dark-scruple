@@ -8,14 +8,21 @@ version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
+const-hex = { workspace = true }
+dirs = { workspace = true }
 clap = { workspace = true, features = ["derive"] }
 http = { workspace = true }
 jsonrpsee = { workspace = true, features = ["http-client"] }
+parking_lot = { workspace = true }
+rand = { workspace = true, features = ["thread_rng"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = { workspace = true }
+dark_scruple = { path = "../lib", features = ["clap"] }
 dark_scruple_app_rpc_api = { path = "../rpc-api" }
 dark_scruple_types = { path = "../types" }
+thiserror = { workspace = true }
+tiny-bip39 = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }

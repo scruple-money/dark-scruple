@@ -9,23 +9,13 @@ use std::{
 };
 
 use dark_scruple::{
-    bundle,
-    chain::{self, SubmitTransactionError},
-    mainchain,
-    miner::{self, Miner},
+    bundle, chain, mainchain,
     node::{self, FatalErrorTx, Node},
     pool,
-    types::{
-        Amount, DepositAddress, PendingWithdrawal, Transaction, Txid,
-        Withdrawal, wallet::ScrupleOutput,
-    },
-    wallet::{self, Payment, Wallet},
+    types::{DepositAddress, PendingWithdrawal, wallet::ScrupleOutput},
 };
-use futures::StreamExt as _;
-use parking_lot::Mutex;
 use serde_json::{Value, json};
 use thiserror::Error;
-use tokio::task::JoinHandle;
 
 #[derive(Debug, Error)]
 pub enum Error {
@@ -35,16 +25,10 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error(transparent)]
     MainChain(#[from] mainchain::Error),
-    #[error("miner error")]
-    Miner(#[from] Box<miner::Error>),
     #[error("node error")]
     Node(#[from] Box<node::Error>),
     #[error("unexpected response from scruple")]
     ScrupleResponse,
-    #[error("Failed to submit transaction")]
-    SubmitTransaction(#[from] Box<SubmitTransactionError>),
-    #[error("wallet error")]
-    Wallet(#[from] Box<wallet::Error>),
 }
 
 impl From<chain::Error> for Error {
@@ -59,31 +43,21 @@ impl From<node::Error> for Error {
     }
 }
 
-impl From<wallet::Error> for Error {
-    fn from(err: wallet::Error) -> Self {
-        Self::Wallet(Box::new(err))
-    }
-}
-
 #[derive(Debug)]
 pub struct Config {
     pub add_peers: HashSet<dark_scruple::types::net::PeerAddress>,
     pub datadir: PathBuf,
     pub main_chain: mainchain::Config,
-    pub mine: bool,
-    pub miner: miner::Config,
     /// Pool that mines our blocks
     pub pool: Option<pool::Config>,
-    pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub server_names: HashSet<String>,
-    pub wallet_dir: PathBuf,
 }
 
-/// Stops the miner, and the pool client, on drop
-struct StopMiner(Arc<AtomicBool>);
+/// Stops the pool client on drop
+struct StopPool(Arc<AtomicBool>);
 
-impl Drop for StopMiner {
+impl Drop for StopPool {
     fn drop(&mut self) {
         self.0.store(true, Ordering::Relaxed);
     }
@@ -92,32 +66,11 @@ impl Drop for StopMiner {
 #[derive(Clone)]
 pub struct App {
     pub node: Arc<Node>,
-    pub wallet: Wallet,
-    mining: Arc<AtomicBool>,
     pub runtime: Arc<tokio::runtime::Runtime>,
-    /// Held while creating a transaction, so that concurrent transactions do
-    /// not spend the same notes
-    send_lock: Arc<Mutex<()>>,
-    _stop_miner: Arc<StopMiner>,
-    _task: Arc<JoinHandle<()>>,
+    _stop_pool: Arc<StopPool>,
 }
 
 impl App {
-    /// Keep the wallet in sync with the node
-    async fn task(node: Arc<Node>, wallet: Wallet) -> Result<(), Error> {
-        let mut changes =
-            futures::stream::select(node.watch_state(), node.watch_mempool());
-        while let Some(()) = changes.next().await {
-            let node = node.clone();
-            let wallet = wallet.clone();
-            let () =
-                tokio::task::spawn_blocking(move || wallet.sync(node.chain()))
-                    .await
-                    .map_err(node::Error::from)??;
-        }
-        Ok(())
-    }
-
     pub fn new(
         config: Config,
         fatal_error_tx: FatalErrorTx,
@@ -127,12 +80,6 @@ impl App {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
-        std::fs::create_dir_all(&config.wallet_dir)?;
-        let wallet = Wallet::new(&config.wallet_dir.join("wallet.mdb"))?;
-        if let Some(seed_phrase_path) = &config.mnemonic_seed_phrase_path {
-            let mnemonic = std::fs::read_to_string(seed_phrase_path)?;
-            let () = wallet.set_seed_from_mnemonic(mnemonic.trim())?;
-        }
         tracing::info!(
             "Using scruple node at {}, drivechain slot {}",
             config.main_chain.rpc_addr,
@@ -148,118 +95,19 @@ impl App {
                 server_names: config.server_names,
             },
             &runtime,
-            fatal_error_tx.clone(),
-        )?);
-        let task = runtime.spawn(node::supervise(
-            "Wallet",
-            Self::task(node.clone(), wallet.clone()),
             fatal_error_tx,
-        ));
+        )?);
         drop(rt_guard);
-        let mining = Arc::new(AtomicBool::new(config.mine));
-        let stop_miner = Arc::new(AtomicBool::new(false));
-        let miner = Miner::new(
-            node.chain().clone(),
-            wallet.clone(),
-            config.miner,
-            &config.wallet_dir.join("scruple-miner.seed"),
-        )
-        .map_err(Box::new)?;
-        let _miner_handle: std::thread::JoinHandle<()> =
-            std::thread::Builder::new()
-                .name("miner".to_owned())
-                .spawn({
-                    let mining = mining.clone();
-                    let stop_miner = stop_miner.clone();
-                    move || miner.run(mining, stop_miner)
-                })?;
+        let stop_pool = Arc::new(AtomicBool::new(false));
         if let Some(pool) = config.pool {
-            let () = pool::spawn(
-                node.chain().clone(),
-                wallet.clone(),
-                pool,
-                stop_miner.clone(),
-            )?;
+            let () =
+                pool::spawn(node.chain().clone(), pool, stop_pool.clone())?;
         }
         Ok(Self {
             node,
-            wallet,
-            mining,
             runtime: Arc::new(runtime),
-            send_lock: Arc::new(Mutex::new(())),
-            _stop_miner: Arc::new(StopMiner(stop_miner)),
-            _task: Arc::new(task),
+            _stop_pool: Arc::new(StopPool(stop_pool)),
         })
-    }
-
-    pub fn is_mining(&self) -> bool {
-        self.mining.load(Ordering::Relaxed)
-    }
-
-    pub fn set_mining(&self, enabled: bool) {
-        self.mining.store(enabled, Ordering::Relaxed);
-    }
-
-    /// Set the wallet seed, and find the notes that belong to it
-    pub fn set_seed_from_mnemonic(&self, mnemonic: &str) -> Result<(), Error> {
-        let () = self.wallet.set_seed_from_mnemonic(mnemonic)?;
-        let () = self.wallet.sync(self.node.chain())?;
-        Ok(())
-    }
-
-    /// Create a transaction, and submit it. Takes a few seconds.
-    pub fn send(
-        &self,
-        payment: Option<Payment>,
-        withdrawal: Option<Withdrawal>,
-        fee: Amount,
-    ) -> Result<Txid, Error> {
-        self.send_with(|wallet| {
-            wallet.create_transaction(rand::rng(), payment, withdrawal, fee)
-        })
-    }
-
-    /// Replace one of our transactions in the mempool by one that does the
-    /// same, but pays a higher fee
-    pub fn bump_fee(&self, txid: Txid, fee: Amount) -> Result<Txid, Error> {
-        let chain = self.node.chain();
-        let original = {
-            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
-            chain
-                .mempool()
-                .try_get(&rotxn, txid)
-                .map_err(chain::Error::from)?
-                .ok_or(wallet::Error::NotReplaceable(txid))?
-        };
-        self.send_with(|wallet| wallet.bump_fee(rand::rng(), &original, fee))
-    }
-
-    /// Replace one of our transactions in the mempool by one that returns its
-    /// notes to the wallet
-    pub fn cancel_transaction(
-        &self,
-        txid: Txid,
-        fee: Amount,
-    ) -> Result<Txid, Error> {
-        self.send_with(|wallet| {
-            wallet.cancel_transaction(rand::rng(), txid, fee)
-        })
-    }
-
-    fn send_with<F>(&self, create: F) -> Result<Txid, Error>
-    where
-        F: FnOnce(&Wallet) -> Result<Transaction, wallet::Error>,
-    {
-        let _guard = self.send_lock.lock();
-        let () = self.wallet.sync(self.node.chain())?;
-        let transaction = create(&self.wallet)?;
-        let () = self
-            .node
-            .submit_transaction(&transaction)
-            .map_err(Box::new)?;
-        // Mark the notes as spent before creating another transaction
-        let () = self.wallet.sync(self.node.chain())?;
-        Ok(transaction.txid())
     }
 
     pub fn pending_withdrawals(&self) -> Result<Vec<PendingWithdrawal>, Error> {

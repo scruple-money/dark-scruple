@@ -1,4 +1,4 @@
-//! The node, without any user interface
+//! The node, without a wallet or any user interface
 
 use mimalloc::MiMalloc;
 
@@ -54,13 +54,9 @@ pub fn start(
         add_peers: config.add_peers,
         datadir: config.datadir,
         main_chain: config.main_chain,
-        mine: config.mine,
-        miner: config.miner,
         pool: config.pool,
-        mnemonic_seed_phrase_path: config.mnemonic_seed_phrase_path,
         net_addr: config.net_addr,
         server_names: config.server_names,
-        wallet_dir: config.wallet_dir,
     };
     App::new(app_config, fatal_error_tx.clone()).inspect(|app| {
         if let Some(addr) = config.wallet_server {

@@ -25,7 +25,7 @@ RUN cargo build --locked --release -p dark_scruple_node -p dark_scruple_cli
 FROM debian:bookworm-slim
 
 # Run as a non-root user so a compromised container cannot write host-mapped
-# paths as root, and so wallet / cookie files created at runtime are not owned
+# paths as root, and so the files created at runtime are not owned
 # by uid 0.
 RUN groupadd --system --gid 1000 dark_scruple \
     && useradd --system --uid 1000 --gid dark_scruple --home-dir /var/lib/dark_scruple \

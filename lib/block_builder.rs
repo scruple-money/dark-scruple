@@ -1,4 +1,4 @@
-//! Builds the blocks that we want to be mined, by ourselves or by a pool
+//! Builds the blocks that we want a pool to mine
 
 use serde_json::Value;
 use thiserror::Error;
@@ -8,7 +8,6 @@ use crate::{
     chain::{self, Candidate, Chain},
     mainchain,
     types::{Amount, Block, BlockHash, Body, Coinbase, Header, orchard},
-    wallet::{self, Wallet},
 };
 
 /// Number of scruple blocks that must follow the scruple block that we refer
@@ -25,8 +24,6 @@ pub enum Error {
     CoinbaseOutput(#[from] orchard::OutputError),
     #[error(transparent)]
     MainChain(#[from] mainchain::Error),
-    #[error("wallet error")]
-    Wallet(#[from] wallet::Error),
 }
 
 /// How long to keep the time of a block that is being mined. Changing it
@@ -66,17 +63,16 @@ pub struct BlockBuilder {
     coinbase: Option<CachedCoinbase>,
     /// Time of the last block, and its parent
     time: Option<(Option<BlockHash>, u64)>,
-    /// Receives the fees
-    wallet: Wallet,
+    fee_address: orchard::Address,
 }
 
 impl BlockBuilder {
-    pub fn new(chain: Chain, wallet: Wallet) -> Self {
+    pub fn new(chain: Chain, fee_address: orchard::Address) -> Self {
         Self {
             chain,
             coinbase: None,
             time: None,
-            wallet,
+            fee_address,
         }
     }
 
@@ -84,7 +80,7 @@ impl BlockBuilder {
         &self.chain
     }
 
-    /// Pays the fees to a shielded output of the wallet
+    /// Pays the fees to a shielded output
     fn get_coinbase(
         &mut self,
         candidate: &Candidate,
@@ -106,7 +102,7 @@ impl BlockBuilder {
         let mut rng = rand::rng();
         let mut builder = orchard::Builder::new_coinbase()?;
         builder.add_output(
-            self.wallet.get_internal_address()?,
+            self.fee_address,
             orchard::NoteValue::from_raw(fees.to_grains()),
         )?;
         let (bundle, _metadata) =

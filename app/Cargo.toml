@@ -16,6 +16,7 @@ scruple = { workspace = true }
 shlex = { workspace = true }
 strum = { workspace = true }
 dark_scruple = { path = "../lib", features = ["clap"] }
+dark_scruple_app_rpc_api = { path = "../rpc-api" }
 dark_scruple_cli = { path = "../cli" }
 dark_scruple_node = { path = "../node" }
 tiny-bip39 = { workspace = true }

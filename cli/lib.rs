@@ -1,19 +1,23 @@
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
+use anyhow::Context as _;
 use clap::{Parser, Subcommand};
 use http::HeaderMap;
 use jsonrpsee::{core::client::ClientT, http_client::HttpClientBuilder};
 
 use dark_scruple_app_rpc_api::{
+    MAX_RESPONSE_SIZE,
     node::{PrivateRpcClient as _, RpcClient as _, get_block::RpcClient as _},
     typewit::const_marker::Bool,
-    wallet::RpcClient as _,
 };
 use dark_scruple_types::{
-    BlockHash, DepositAddress, ScrupleAddress, ShieldedAddress, Transaction,
-    Txid, net::PeerAddress,
+    BlockHash, DepositAddress, Transaction, Txid, net::PeerAddress,
 };
 use tracing_subscriber::layer::SubscriberExt as _;
+
+pub mod wallet;
+
+use wallet::{NodeClient, WalletClient};
 
 /// Parse the JSON representation of a transaction
 fn parse_transaction(
@@ -25,7 +29,7 @@ fn parse_transaction(
 
 #[derive(Clone, Debug, Subcommand)]
 #[command(arg_required_else_help(true))]
-pub enum Command {
+pub enum NodeCommand {
     /// Tell scruple miners about a confirmed deposit or proposal output, so
     /// that they sweep it
     AnnounceScrupleOutput {
@@ -36,8 +40,6 @@ pub enum Command {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Get balance in grains
-    Balance,
     /// Connect to a peer
     ConnectPeer { addr: PeerAddress },
     /// Get the scruple address to pay in order to deposit to a deposit address
@@ -47,20 +49,6 @@ pub enum Command {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Replace an unconfirmed transaction of the wallet by one that does the
-    /// same, but pays a higher fee
-    BumpFee {
-        txid: Txid,
-        #[arg(long)]
-        fee_grains: u64,
-    },
-    /// Replace an unconfirmed transaction of the wallet by one that returns
-    /// the funds to the wallet
-    CancelTransaction {
-        txid: Txid,
-        #[arg(long)]
-        fee_grains: u64,
-    },
     /// Get the scruple address to pay in order to propose the next bundle of
     /// withdrawals
     CreateProposalOutput {
@@ -68,28 +56,15 @@ pub enum Command {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Transfer funds to the specified address
-    CreateTransfer {
-        dest: ShieldedAddress,
-        #[arg(long)]
-        value_grains: u64,
-        #[arg(long)]
-        fee_grains: u64,
-    },
-    /// Burn funds in order to withdraw them to a scruple address. The address
-    /// and the amount are public.
-    CreateWithdrawal {
-        scruple_address: ScrupleAddress,
-        #[arg(long)]
-        amount_grains: u64,
-        #[arg(long)]
-        fee_grains: u64,
-    },
     /// Delete peer from known_peers DB.
     /// Connections to the peer are not terminated.
     ForgetPeer { addr: PeerAddress },
     /// Generate a mnemonic seed phrase
     GenerateMnemonic,
+    /// Get the network that this chain belongs to
+    GetInfo,
+    /// Get all transactions in the mempool
+    GetMempool,
     /// Get the hash of scruple's best block
     GetBestMainchainBlockHash,
     /// Get the best sidechain block hash
@@ -104,20 +79,8 @@ pub enum Command {
     /// Get the block hash at the specified height in the active chain, if it
     /// exists
     GetBlockHash { height: u32 },
-    /// Get the deposit addresses that were given out, oldest first
-    GetDepositAddresses,
-    /// Get a new address
-    GetNewAddress,
-    /// Get a new address for a single deposit from scruple
-    GetNewDepositAddress,
     /// Get transaction by txid
     GetTransaction { txid: Txid },
-    /// Get wallet addresses, oldest first
-    GetWalletAddresses,
-    /// Get the confirmed unspent notes of the wallet
-    GetWalletNotes,
-    /// Get the notes that unconfirmed transactions pay to the wallet
-    GetWalletNotesUnconfirmed,
     /// Invalidate a block, potentially re-orging to a valid ancestor of the
     /// current tip.
     InvalidateBlock { block_hash: BlockHash },
@@ -132,13 +95,6 @@ pub enum Command {
     PendingWithdrawals,
     /// Remove a tx from the mempool
     RemoveFromMempool { txid: Txid },
-    /// Start or stop merge-mining
-    SetMining {
-        #[arg(action = clap::ArgAction::Set)]
-        enabled: bool,
-    },
-    /// Set the wallet seed from a mnemonic seed phrase
-    SetSeedFromMnemonic { mnemonic: String },
     /// Get total value of the unspent notes, in grains
     SidechainWealth,
     /// Verify and broadcast a transaction
@@ -148,6 +104,15 @@ pub enum Command {
     },
     /// Stop the node
     Stop,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+#[command(arg_required_else_help(true))]
+pub enum Command {
+    #[command(flatten)]
+    Node(NodeCommand),
+    #[command(flatten, next_help_heading = "Wallet")]
+    Wallet(wallet::Command),
 }
 
 fn default_rpc_url() -> url::Url {
@@ -167,19 +132,24 @@ pub struct Cli {
     #[arg(short, long, help = "Enable verbose HTTP output")]
     pub verbose: bool,
 
+    /// Directory of the wallet, which only the wallet commands use. The
+    /// wallet's keys are never sent to the node.
+    #[arg(long)]
+    pub wallet_dir: Option<PathBuf>,
+
     #[command(subcommand)]
     pub command: Command,
 }
 /// Handle a command, returning CLI output
-async fn handle_command<RpcClient>(
+pub async fn handle_node_command<RpcClient>(
     rpc_client: &RpcClient,
-    command: Command,
+    command: NodeCommand,
 ) -> anyhow::Result<String>
 where
     RpcClient: ClientT + Sync,
 {
     Ok(match command {
-        Command::AnnounceScrupleOutput {
+        NodeCommand::AnnounceScrupleOutput {
             fake_keys,
             refund_key,
         } => {
@@ -188,15 +158,11 @@ where
                 .await?;
             res.to_string()
         }
-        Command::Balance => {
-            let res = rpc_client.balance().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        Command::ConnectPeer { addr } => {
+        NodeCommand::ConnectPeer { addr } => {
             let () = rpc_client.connect_peer(addr).await?;
             String::default()
         }
-        Command::CreateDepositOutput {
+        NodeCommand::CreateDepositOutput {
             address,
             refund_key,
         } => {
@@ -205,52 +171,36 @@ where
                 .await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::BumpFee { txid, fee_grains } => {
-            let res = rpc_client.bump_fee(txid, fee_grains).await?;
-            res.to_string()
-        }
-        Command::CancelTransaction { txid, fee_grains } => {
-            let res = rpc_client.cancel_transaction(txid, fee_grains).await?;
-            res.to_string()
-        }
-        Command::CreateProposalOutput { refund_key } => {
+        NodeCommand::CreateProposalOutput { refund_key } => {
             let res = rpc_client.create_proposal_output(refund_key).await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::CreateTransfer {
-            dest,
-            value_grains,
-            fee_grains,
-        } => {
-            let res = rpc_client
-                .create_transfer(dest, value_grains, fee_grains)
-                .await?;
-            res.to_string()
-        }
-        Command::CreateWithdrawal {
-            scruple_address,
-            amount_grains,
-            fee_grains,
-        } => {
-            let res = rpc_client
-                .create_withdrawal(scruple_address, amount_grains, fee_grains)
-                .await?;
-            res.to_string()
-        }
-        Command::ForgetPeer { addr } => {
+        NodeCommand::ForgetPeer { addr } => {
             let () = rpc_client.forget_peer(addr).await?;
             String::default()
         }
-        Command::GenerateMnemonic => rpc_client.generate_mnemonic().await?,
-        Command::GetBestMainchainBlockHash => {
+        NodeCommand::GenerateMnemonic => bip39::Mnemonic::new(
+            bip39::MnemonicType::Words12,
+            bip39::Language::English,
+        )
+        .to_string(),
+        NodeCommand::GetInfo => {
+            let res = rpc_client.get_info().await?;
+            serde_json::to_string_pretty(&res)?
+        }
+        NodeCommand::GetMempool => {
+            let res = rpc_client.get_mempool().await?;
+            serde_json::to_string_pretty(&res)?
+        }
+        NodeCommand::GetBestMainchainBlockHash => {
             let res = rpc_client.get_best_mainchain_block_hash().await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::GetBestSidechainBlockHash => {
+        NodeCommand::GetBestSidechainBlockHash => {
             let res = rpc_client.get_best_sidechain_block_hash().await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::GetBlock {
+        NodeCommand::GetBlock {
             block_hash,
             verbose,
         } => match verbose {
@@ -265,88 +215,55 @@ where
                 serde_json::to_string_pretty(&block)?
             }
         },
-        Command::GetBlockcount => {
+        NodeCommand::GetBlockcount => {
             let res = rpc_client.getblockcount().await?;
             res.to_string()
         }
-        Command::GetBlockHash { height } => {
+        NodeCommand::GetBlockHash { height } => {
             let res = rpc_client.get_block_hash(height).await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::GetDepositAddresses => {
-            let res = rpc_client.get_deposit_addresses().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        Command::GetNewAddress => {
-            let res = rpc_client.get_new_address().await?;
-            res.to_string()
-        }
-        Command::GetNewDepositAddress => {
-            let res = rpc_client.get_new_deposit_address().await?;
-            res.to_string()
-        }
-        Command::GetTransaction { txid } => {
+        NodeCommand::GetTransaction { txid } => {
             let res = rpc_client.get_transaction(txid).await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::GetWalletAddresses => {
-            let res = rpc_client.get_wallet_addresses().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        Command::GetWalletNotes => {
-            let res = rpc_client.get_wallet_notes().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        Command::GetWalletNotesUnconfirmed => {
-            let res = rpc_client.get_wallet_notes_unconfirmed().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        Command::InvalidateBlock { block_hash } => {
+        NodeCommand::InvalidateBlock { block_hash } => {
             let () = rpc_client.invalidate_block(block_hash).await?;
             String::default()
         }
-        Command::ListPeers => {
+        NodeCommand::ListPeers => {
             let res = rpc_client.list_peers().await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::NextWithdrawalBundle => {
+        NodeCommand::NextWithdrawalBundle => {
             let res = rpc_client.next_withdrawal_bundle().await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::OpenApiSchema => {
+        NodeCommand::OpenApiSchema => {
             use utoipa::OpenApi as _;
             let mut schema =
                 dark_scruple_app_rpc_api::open_api::RpcDoc::openapi();
             schema.merge(dark_scruple_app_rpc_api::node::PrivateRpcDoc::openapi());
             schema.merge(dark_scruple_app_rpc_api::node::RpcDoc::openapi());
-            schema.merge(dark_scruple_app_rpc_api::wallet::RpcDoc::openapi());
             schema.to_pretty_json()?
         }
-        Command::PendingWithdrawals => {
+        NodeCommand::PendingWithdrawals => {
             let res = rpc_client.pending_withdrawals().await?;
             serde_json::to_string_pretty(&res)?
         }
-        Command::RemoveFromMempool { txid } => {
+        NodeCommand::RemoveFromMempool { txid } => {
             let () = rpc_client.remove_from_mempool(txid).await?;
             String::default()
         }
-        Command::SetMining { enabled } => {
-            let () = rpc_client.set_mining(enabled).await?;
-            String::default()
-        }
-        Command::SetSeedFromMnemonic { mnemonic } => {
-            let () = rpc_client.set_seed_from_mnemonic(mnemonic).await?;
-            String::default()
-        }
-        Command::SidechainWealth => {
+        NodeCommand::SidechainWealth => {
             let res = rpc_client.sidechain_wealth().await?;
             res.to_string()
         }
-        Command::SubmitTransaction { transaction } => {
+        NodeCommand::SubmitTransaction { transaction } => {
             let res = rpc_client.submit_transaction(*transaction).await?;
             res.to_string()
         }
-        Command::Stop => {
+        NodeCommand::Stop => {
             let () = rpc_client.stop().await?;
             String::default()
         }
@@ -372,6 +289,23 @@ impl Cli {
 
         const DEFAULT_TIMEOUT: u64 = 60;
 
+        let command = match self.command {
+            Command::Node(command) => command,
+            Command::Wallet(command) => {
+                let wallet_dir = self
+                    .wallet_dir
+                    .or_else(wallet::default_wallet_dir)
+                    .context("specify the wallet directory")?;
+                let runtime = tokio::runtime::Handle::current();
+                return tokio::task::spawn_blocking(move || {
+                    let node = NodeClient::new(&self.rpc_url, runtime)?;
+                    let client = WalletClient::new(&wallet_dir, node)?;
+                    wallet::handle_command(&client, command)
+                })
+                .await?;
+            }
+        };
+
         let request_id = uuid::Uuid::new_v4().as_simple().to_string();
 
         tracing::info!("request ID: {}", request_id);
@@ -380,6 +314,7 @@ impl Cli {
             .request_timeout(Duration::from_secs(
                 self.timeout.unwrap_or(DEFAULT_TIMEOUT),
             ))
+            .max_response_size(MAX_RESPONSE_SIZE)
             .set_rpc_middleware(
                 jsonrpsee::core::middleware::RpcServiceBuilder::new()
                     .rpc_logger(1024),
@@ -390,7 +325,6 @@ impl Cli {
             )]));
 
         let client = builder.build(self.rpc_url)?;
-        let result = handle_command(&client, self.command).await?;
-        Ok(result)
+        handle_node_command(&client, command).await
     }
 }

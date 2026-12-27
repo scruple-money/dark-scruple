@@ -16,8 +16,8 @@ struct Row {
 }
 
 fn get_rows(app: &App) -> Result<Vec<Row>, Error> {
-    let unconfirmed = app.wallet.get_unconfirmed_notes()?;
-    let mut confirmed = app.wallet.get_notes()?;
+    let unconfirmed = app.client.wallet.get_unconfirmed_notes()?;
+    let mut confirmed = app.client.wallet.get_notes()?;
     confirmed.sort_by_key(|note| std::cmp::Reverse(note.height));
     let unconfirmed = unconfirmed.into_iter().map(|note| Row {
         height: "unconfirmed".to_owned(),

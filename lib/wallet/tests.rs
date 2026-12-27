@@ -4,8 +4,14 @@ use crate::{
     mempool::{Rejected, min_relay_fee},
     state::{InvalidBlock, InvalidBundle, InvalidTransaction},
     test_util::{MainEvents, TestChain},
-    types::{Amount, Coinbase, Deposit, Payout, Transaction, Withdrawal},
-    wallet::{DEPOSIT_LOOKAHEAD, Error, NoteOrigin, Payment, Wallet},
+    types::{
+        Amount, BlockHash, Coinbase, Deposit, Payout, Transaction, Withdrawal,
+        light,
+    },
+    wallet::{
+        DEPOSIT_LOOKAHEAD, Error, NoteOrigin, Payment, Source, Wallet,
+        WalletBlock,
+    },
 };
 
 const RECEIVER: &str =
@@ -457,4 +463,62 @@ fn upgrade_keeps_the_seed() {
         .unwrap();
     wallet.sync(&new_chain.chain).unwrap();
     assert_eq!(balance(&wallet).0, 9000);
+}
+
+/// Encodes blocks like the RPC server does
+struct Remote<'a>(&'a TestChain);
+
+impl Source for Remote<'_> {
+    type Error = crate::chain::Error;
+
+    fn block_hash(
+        &self,
+        height: u32,
+    ) -> Result<Option<BlockHash>, Self::Error> {
+        self.0.chain.block_hash(height)
+    }
+
+    fn blocks(&self, from: u32) -> Result<Vec<WalletBlock>, Self::Error> {
+        let blocks = light::encode(&Source::blocks(&self.0.chain, from)?);
+        Ok(light::decode(&blocks).unwrap())
+    }
+
+    fn mempool(&self) -> Result<Vec<Transaction>, Self::Error> {
+        Source::mempool(&self.0.chain)
+    }
+}
+
+#[test]
+fn syncs_with_a_remote_node() {
+    let test = TestChain::new();
+    let wallet = test.new_wallet("wallet", 1);
+    test.try_mine(deposit(&wallet, 7000), Coinbase::default(), Vec::new())
+        .unwrap();
+    wallet.sync(&Remote(&test)).unwrap();
+    assert_eq!(balance(&wallet), (7000, 7000));
+
+    let payment = Payment {
+        address: wallet.get_new_address().unwrap(),
+        value: Amount::from_grains(1000),
+    };
+    let transaction = wallet
+        .create_transaction(
+            rand::rng(),
+            Some(payment),
+            None,
+            Amount::from_grains(500),
+        )
+        .unwrap();
+    let coinbase = test.coinbase(wallet.get_internal_address().unwrap(), 500);
+    test.try_mine(MainEvents::default(), coinbase, vec![transaction])
+        .unwrap();
+    wallet.sync(&Remote(&test)).unwrap();
+    assert_eq!(balance(&wallet), (7000, 7000));
+    assert_eq!(wallet.get_notes().unwrap().len(), 3);
+
+    test.disconnect_tip();
+    wallet.sync(&Remote(&test)).unwrap();
+    assert_eq!(balance(&wallet), (7000, 7000));
+    assert_eq!(wallet.get_notes().unwrap().len(), 1);
+    assert_eq!(wallet.try_get_tip().unwrap(), test.tip());
 }

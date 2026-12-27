@@ -1,3 +1,4 @@
+use clap::Parser as _;
 use dark_scruple_node::{cli::Cli, configure_mimalloc, logging};
 use futures::StreamExt as _;
 use tokio::signal::ctrl_c;
@@ -5,7 +6,7 @@ use tokio::signal::ctrl_c;
 fn main() -> anyhow::Result<()> {
     configure_mimalloc();
 
-    let config = Cli::parse_as(env!("CARGO_BIN_NAME")).get_config()?;
+    let config = Cli::parse().get_config()?;
     let _rolling_log_guard = logging::set_tracing_subscriber(
         config.log_dir.as_deref(),
         config.log_level,

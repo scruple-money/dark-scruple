@@ -1,4 +1,5 @@
-use dark_scruple::{chain, mainchain::Tip, types::Amount};
+use dark_scruple::types::{Amount, MainBlockHash};
+use dark_scruple_app_rpc_api::node::RpcClient as _;
 use eframe::egui::{self, Button};
 
 use crate::{
@@ -7,7 +8,7 @@ use crate::{
 };
 
 struct Inner {
-    tip: Tip,
+    tip_hash: MainBlockHash,
     wealth: Amount,
 }
 
@@ -19,11 +20,18 @@ pub(super) struct Info {
 impl Info {
     fn refresh(&mut self, app: &App) {
         self.inner.start(app, |app| {
-            let chain = app.node.chain();
-            let tip = chain.main_chain().tip()?;
-            let rotxn = chain.env().read_txn().map_err(chain::Error::from)?;
-            let wealth = chain.state().get_pool_value(&rotxn)?;
-            Ok(Inner { tip, wealth })
+            let node = &app.client.node;
+            let inner = node.wait(async {
+                let wealth = node.client.sidechain_wealth().await?;
+                Ok(Inner {
+                    tip_hash: node
+                        .client
+                        .get_best_mainchain_block_hash()
+                        .await?,
+                    wealth: Amount::from_grains(wealth),
+                })
+            })?;
+            Ok(inner)
         });
     }
 
@@ -38,15 +46,16 @@ impl Info {
         {
             self.refresh(app);
         }
-        let main_chain = app.node.chain().main_chain();
-        let mut rows = vec![
-            ("Network", main_chain.network().to_string()),
-            ("Drivechain slot", main_chain.slot().to_string()),
-        ];
-        if let Some(Inner { tip, wealth }) = self.inner.show(ui) {
+        let mut rows = Vec::new();
+        if let Some(status) = app.status() {
             rows.extend([
-                ("Scruple tip height", tip.main_ref.height.to_string()),
-                ("Scruple tip hash", tip.main_ref.hash.to_string()),
+                ("Network", status.info.network.clone()),
+                ("Drivechain slot", status.info.slot.to_string()),
+            ]);
+        }
+        if let Some(Inner { tip_hash, wealth }) = self.inner.show(ui) {
+            rows.extend([
+                ("Scruple tip hash", tip_hash.to_string()),
                 ("Sidechain wealth", show_amount(*wealth)),
             ]);
         }

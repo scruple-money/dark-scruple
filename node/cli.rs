@@ -6,10 +6,10 @@ use std::{
     sync::LazyLock,
 };
 
-use clap::{Arg, CommandFactory as _, FromArgMatches as _, Parser};
+use clap::{Arg, Parser};
 use dark_scruple::{
-    mainchain, miner, pool,
-    types::{ScrupleAddress, net::DEFAULT_PORT},
+    mainchain, pool,
+    types::{ShieldedAddress, net::DEFAULT_PORT},
 };
 
 use scruple::params::NetworkParams;
@@ -23,15 +23,11 @@ pub struct Config {
     pub log_level: tracing::Level,
     pub log_level_file: tracing::Level, // Level for logs that get written to file
     pub main_chain: mainchain::Config,
-    pub mine: bool,
-    pub miner: miner::Config,
-    pub mnemonic_seed_phrase_path: Option<PathBuf>,
     pub net_addr: SocketAddr,
     pub pool: Option<pool::Config>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
     pub server_names: HashSet<String>,
-    pub wallet_dir: PathBuf,
     /// Where to serve light wallets, if at all
     pub wallet_server: Option<String>,
 }
@@ -47,15 +43,11 @@ impl Config {
             log_level,
             log_level_file,
             main_chain,
-            mine,
-            miner,
-            mnemonic_seed_phrase_path,
             net_addr,
             pool,
             private_rpc_addr,
             rpc_addr,
             server_names,
-            wallet_dir,
             wallet_server,
         } = self;
         let add_peers = std::fmt::from_fn(|f| {
@@ -74,16 +66,11 @@ impl Config {
             %log_level,
             %log_level_file,
             ?main_chain,
-            %mine,
-            ?miner,
-            mnemonic_seed_phrase_path = mnemonic_seed_phrase_path.as_ref()
-                .map(|path| tracing::field::display(path.display())),
             %net_addr,
             pool = pool.as_ref().map(tracing::field::debug),
             %private_rpc_addr,
             %rpc_addr,
             ?server_names,
-            wallet_dir = %wallet_dir.display(),
             wallet_server,
             msg,
         )
@@ -159,7 +146,7 @@ impl clap::Args for DatadirArg {
                 .value_parser(clap::builder::PathBufValueParser::new())
                 .long("datadir")
                 .short('d')
-                .help("Data directory for storing blockchain and wallet data");
+                .help("Data directory for storing blockchain data");
             match DEFAULT_DATA_DIR.deref() {
                 None => arg.required(true),
                 Some(datadir) => {
@@ -175,14 +162,12 @@ impl clap::Args for DatadirArg {
 }
 
 #[derive(Clone, Debug, Parser)]
-#[command(author, version, about, long_about = None)]
+#[command(name = "dark_scruple", author, version, about, long_about = None)]
 pub struct Cli {
     /// Additional peers to dial on startup, as `host:port`. May be given
     /// more than once. Peers are remembered after connecting to them once.
     #[arg(long = "add-peer")]
     add_peers: Vec<dark_scruple::types::net::PeerAddress>,
-    /// Data directory for storing blockchain data.
-    /// Wallet data is stored here by default.
     #[command(flatten)]
     datadir: DatadirArg,
     /// Directory in which to store log files.
@@ -202,32 +187,18 @@ pub struct Cli {
     #[arg(default_value_t = tracing::Level::DEBUG, long)]
     log_level: tracing::Level,
 
-    /// Merge-mine this chain with scruple. Mining can also be started later.
-    #[arg(long)]
-    mine: bool,
-    /// Limit the number of hashes per second when mining
-    #[arg(long)]
-    mine_hashes_per_sec: Option<u64>,
-    /// Scruple address that receives scruple block rewards when mining.
-    /// By default, they are paid to a key that is stored in the wallet
-    /// directory.
-    #[arg(long)]
-    mine_scruple_payout: Option<ScrupleAddress>,
-    /// Do not vote on withdrawal bundles when mining, or through the pool
-    #[arg(long)]
-    mine_without_voting: bool,
-
-    /// Path to a mnemonic seed phrase
-    #[arg(long)]
-    mnemonic_seed_phrase_path: Option<PathBuf>,
     /// Socket address to use for P2P networking
     #[arg(default_value_t = DEFAULT_NET_ADDR, long, short)]
     net_addr: SocketAddr,
     /// Have a scruple mining pool merge-mine this chain, and vote for its
     /// withdrawal bundles. This is the base URL of the pool, for example
     /// `http://pool.example:8334`.
-    #[arg(long, requires = "pool_token")]
+    #[arg(long, requires_all = ["pool_token", "pool_address"])]
     pool: Option<url::Url>,
+    /// Shielded address of the pool, which receives the fees of the blocks
+    /// that it mines
+    #[arg(long)]
+    pool_address: Option<ShieldedAddress>,
     /// Token of this chain's drivechain slot, from the operator of the pool
     #[arg(long, env = "DARK_SCRUPLE_POOL_TOKEN", hide_env_values = true)]
     pool_token: Option<String>,
@@ -259,23 +230,14 @@ pub struct Cli {
             .range(0..scruple::drivechain::SLOTS as i64),
     )]
     slot: u8,
-    /// Data directory for storing wallet data
-    #[arg(long)]
-    wallet_dir: Option<PathBuf>,
     /// Let light wallets use this node, over HTTP at this address, for example
-    /// `127.0.0.1:4180`. This cannot reach the node's own wallet, so it can be
-    /// public, but it should be behind a proxy with TLS then.
+    /// `127.0.0.1:4180`. It can be public, but it should be behind a proxy with
+    /// TLS then.
     #[arg(long, value_name = "HOST:PORT")]
     wallet_server: Option<String>,
 }
 
 impl Cli {
-    /// Parse the arguments of the process. Exits if they are not valid.
-    pub fn parse_as(binary_name: &'static str) -> Self {
-        let matches = Self::command().name(binary_name).get_matches();
-        Self::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
-    }
-
     pub fn get_config(self) -> anyhow::Result<Config> {
         let datadir = self.datadir.0;
         let log_dir = match self.log_dir {
@@ -293,7 +255,6 @@ impl Cli {
                 }
             }
         };
-        let wallet_dir = self.wallet_dir.unwrap_or_else(|| datadir.clone());
         let mainnet = scruple::params::Network::Mainnet;
         let main_chain = mainchain::Config {
             rpc_addr: match self.scruple_rpc_addr {
@@ -317,25 +278,17 @@ impl Cli {
             log_level: self.log_level,
             log_level_file: self.log_level_file,
             main_chain,
-            mine: self.mine,
-            miner: miner::Config {
-                hashes_per_sec: self.mine_hashes_per_sec,
-                scruple_payout: self.mine_scruple_payout,
-                vote: !self.mine_without_voting,
-            },
-            mnemonic_seed_phrase_path: self.mnemonic_seed_phrase_path,
             net_addr: self.net_addr,
-            pool: self.pool.zip(self.pool_token).map(|(url, token)| {
-                pool::Config {
+            pool: self.pool.zip(self.pool_token).zip(self.pool_address).map(
+                |((url, token), address)| pool::Config {
                     url,
                     token,
-                    vote: !self.mine_without_voting,
-                }
-            }),
+                    address,
+                },
+            ),
             private_rpc_addr: self.private_rpc_addr,
             rpc_addr: self.rpc_addr,
             server_names: HashSet::from_iter(self.server_names),
-            wallet_dir,
             wallet_server: self.wallet_server,
         })
     }

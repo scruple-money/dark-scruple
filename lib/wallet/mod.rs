@@ -5,7 +5,7 @@
 //! scruple can only carry the `pk_d` of an address, so two deposit addresses
 //! of the same account would be identical.
 
-use std::{collections::HashSet, path::Path, rc::Rc};
+use std::{collections::HashSet, path::Path, rc::Rc, sync::Arc};
 
 use fallible_iterator::FallibleIterator as _;
 use futures::{Stream, StreamExt as _};
@@ -14,19 +14,16 @@ use heed::{
     types::{Bytes, SerdeBincode, U8, U32},
 };
 use incrementalmerkletree::{Position, Retention};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use sneed::UnitKey;
 use tokio_stream::{StreamMap, wrappers::WatchStream};
 
 use crate::{
-    chain::Chain,
     db::{IncompatibleVersion, MIN_DB_VERSION, MIN_WALLET_DB_VERSION},
-    state::BlockEffects,
     types::{
-        Amount, AmountOverflowError, BlockHash, Body, DepositAddress,
-        Transaction, Txid, UnsignedTransaction, VERSION, Version, Withdrawal,
-        authorization,
+        Amount, AmountOverflowError, BlockHash, DepositAddress, Transaction,
+        Txid, UnsignedTransaction, VERSION, Version, Withdrawal, authorization,
         orchard::{self, ShardTree, ShardTreeDb, ShardTreeDbTxn},
         wallet::Balance,
     },
@@ -34,7 +31,9 @@ use crate::{
 };
 
 pub mod error;
+pub mod source;
 pub use error::Error;
+pub use source::{Source, WalletBlock};
 
 #[cfg(test)]
 mod htlc_tests;
@@ -155,6 +154,8 @@ pub struct Wallet {
     unconfirmed_spends:
         DatabaseUnique<SerdeBincode<orchard::Nullifier>, SerdeBincode<Txid>>,
     _version: DatabaseUnique<UnitKey, SerdeBincode<Version>>,
+    /// Held while syncing
+    sync_lock: Arc<Mutex<()>>,
 }
 
 type SharedDbTxn<'a> = Rc<RwLock<Option<ShardTreeDbTxn<'a, WalletEnv>>>>;
@@ -257,6 +258,7 @@ impl Wallet {
             unconfirmed_notes,
             unconfirmed_spends,
             _version: version,
+            sync_lock: Arc::new(Mutex::new(())),
         })
     }
 
@@ -323,7 +325,20 @@ impl Wallet {
             bip39::Language::English,
         )
         .map_err(Error::ParseMnemonic)?;
-        let seed = bip39::Seed::new(&mnemonic, "");
+        self.set_mnemonic(&mnemonic)
+    }
+
+    /// Set the seed from the entropy of a mnemonic seed phrase,
+    /// if the seed does not already exist
+    pub fn set_seed_from_entropy(&self, entropy: &[u8]) -> Result<(), Error> {
+        let mnemonic =
+            bip39::Mnemonic::from_entropy(entropy, bip39::Language::English)
+                .map_err(Error::ParseMnemonic)?;
+        self.set_mnemonic(&mnemonic)
+    }
+
+    fn set_mnemonic(&self, mnemonic: &bip39::Mnemonic) -> Result<(), Error> {
+        let seed = bip39::Seed::new(mnemonic, "");
         let seed_bytes: [u8; 64] = seed.as_bytes().try_into().unwrap();
         self.set_seed(&seed_bytes)
     }
@@ -493,6 +508,21 @@ impl Wallet {
         Ok((tree, db_txn, txn))
     }
 
+    fn get_shard_tree_rw<'a>(
+        &self,
+        rwtxn: RwTxn<'a>,
+    ) -> Result<(ShardTree<'a, WalletEnv>, SharedDbTxn<'a>, RwTxn<'a>), Error>
+    {
+        let (tree, db_txn, txn) =
+            self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
+        match txn {
+            ShardTreeDbTxn::Rw(rwtxn) => Ok((tree, db_txn, rwtxn)),
+            ShardTreeDbTxn::Ro(_) => {
+                unreachable!("the txn is returned as it was")
+            }
+        }
+    }
+
     /// Returns the rwtxn
     fn put_shard_tree<'a>(
         rwtxn: RwTxn<'a>,
@@ -534,25 +564,26 @@ impl Wallet {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn connect_block<'a>(
         &self,
         rwtxn: &mut RwTxn<'a>,
         shard_tree: &mut ShardTree<'a, WalletEnv>,
         keys: &ViewingKeys,
         height: u32,
-        block_hash: BlockHash,
-        body: &Body,
-        effects: &BlockEffects,
+        block: &WalletBlock,
     ) -> Result<(), Error> {
+        let WalletBlock {
+            hash: block_hash,
+            prev_hash: _,
+            body,
+            deposits,
+        } = block;
         let mut next_position = shard_tree
             .max_leaf_position(None)?
             .map_or(0, |position| u64::from(position) + 1);
         // Must be the same order as in `State::connect_block`
-        for credited in &effects.deposits {
-            let note = credited
-                .note()
-                .expect("the state only credits deposits that have a note");
+        for credited in deposits {
+            let note = credited.note().ok_or(Error::InvalidDeposit)?;
             let address = credited.deposit.address;
             let account = self.deposit_accounts.try_get(rwtxn, &address)?;
             let position = Position::from(next_position);
@@ -586,7 +617,7 @@ impl Wallet {
             .coinbase
             .orchard_bundle
             .iter()
-            .map(|bundle| (NoteOrigin::Coinbase(block_hash), bundle));
+            .map(|bundle| (NoteOrigin::Coinbase(*block_hash), bundle));
         let transactions = body.transactions.iter().map(|transaction| {
             (
                 NoteOrigin::Transaction(transaction.txid()),
@@ -635,7 +666,7 @@ impl Wallet {
                 )?;
             }
         }
-        self.blocks.put(rwtxn, &height, &block_hash)?;
+        self.blocks.put(rwtxn, &height, block_hash)?;
         Ok(())
     }
 
@@ -700,118 +731,122 @@ impl Wallet {
 
     /// Update the wallet to the node's tip and mempool.
     /// Does nothing if the wallet has no keys yet.
-    pub fn sync(&self, chain: &Chain) -> Result<(), Error> {
+    pub fn sync<S: Source>(&self, source: &S) -> Result<(), Error> {
+        let source_err = |err: S::Error| Error::Source(Box::new(err));
         if !self.has_keys()? {
             return Ok(());
         }
-        let mut rwtxn = self.env.write_txn()?;
-        let chain_rotxn = chain.env().read_txn()?;
-        let keys = self.get_viewing_keys(&rwtxn)?;
-        let wallet_tip = self.blocks.last(&rwtxn)?;
-        if wallet_tip != chain.state().try_get_tip(&chain_rotxn)? {
-            let (mut shard_tree, db_txn, txn) =
-                self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
-            let ShardTreeDbTxn::Rw(txn) = txn else {
-                unreachable!("the txn is returned as it was")
-            };
-            rwtxn = txn;
-            // Disconnect blocks that are not active any more. The node may
-            // have deleted them.
-            let mut tip = wallet_tip;
-            while let Some((height, block_hash)) = tip
-                && chain.state().try_get_block_hash(&chain_rotxn, height)?
-                    != Some(block_hash)
-            {
-                self.disconnect_block(&mut rwtxn, height)?;
-                tip = self.blocks.last(&rwtxn)?;
-            }
-            let tip_hash = tip.map(|(_, block_hash)| block_hash);
-            if tip != wallet_tip {
-                let checkpoint_id = self
-                    .note_commitments
-                    .get_checkpoint_id(&rwtxn, tip_hash)?;
-                if !shard_tree.truncate_to_checkpoint(&checkpoint_id)? {
-                    return Err(Error::OrchardShardTreeTruncate {
-                        checkpoint: tip_hash,
-                    });
-                }
-                // Store the truncated tree before adding checkpoints, since
-                // the sequence numbers of checkpoints are read from the DB
-                rwtxn = Self::put_shard_tree(rwtxn, db_txn, shard_tree)?;
-                let (tree, db_txn, txn) =
-                    self.get_shard_tree(ShardTreeDbTxn::Rw(rwtxn))?;
-                let ShardTreeDbTxn::Rw(txn) = txn else {
-                    unreachable!("the txn is returned as it was")
-                };
-                rwtxn = self.connect_blocks(
-                    txn,
-                    db_txn,
-                    tree,
-                    &keys,
-                    chain,
-                    &chain_rotxn,
-                    tip,
-                )?;
-            } else {
-                rwtxn = self.connect_blocks(
-                    rwtxn,
-                    db_txn,
-                    shard_tree,
-                    &keys,
-                    chain,
-                    &chain_rotxn,
-                    tip,
-                )?;
+        let _guard = self.sync_lock.lock();
+        loop {
+            let fork = self.find_fork(source)?;
+            let next_height = fork.map_or(0, |(height, _)| height + 1);
+            let blocks = source.blocks(next_height).map_err(source_err)?;
+            // Stops if the node switched to other blocks in the meantime. The
+            // next sync continues from there.
+            if !self.update_blocks(fork, &blocks)? {
+                break;
             }
         }
-        let mempool = chain.mempool().take_all(&chain_rotxn)?;
+        let mempool = source.mempool().map_err(source_err)?;
+        let mut rwtxn = self.env.write_txn()?;
+        let keys = self.get_viewing_keys(&rwtxn)?;
         self.update_unconfirmed(&mut rwtxn, &keys, &mempool)?;
         rwtxn.commit()?;
         Ok(())
     }
 
-    /// Connect every active block after `tip`
-    #[allow(clippy::too_many_arguments)]
-    fn connect_blocks<'a>(
+    /// The last block of the wallet that is still active
+    fn find_fork<S: Source>(
         &self,
-        mut rwtxn: RwTxn<'a>,
-        db_txn: SharedDbTxn<'a>,
-        mut shard_tree: ShardTree<'a, WalletEnv>,
-        keys: &ViewingKeys,
-        chain: &Chain,
-        chain_rotxn: &sneed::RoTxn,
-        tip: Option<(u32, BlockHash)>,
-    ) -> Result<RwTxn<'a>, Error> {
-        let mut checkpoint_seq =
-            self.note_commitments.next_checkpoint_seq(&rwtxn)?;
-        let mut height = tip.map_or(0, |(height, _)| height + 1);
-        while let Some(block_hash) =
-            chain.state().try_get_block_hash(chain_rotxn, height)?
+        source: &S,
+    ) -> Result<Option<(u32, BlockHash)>, Error> {
+        let mut tip = self.try_get_tip()?;
+        while let Some((height, block_hash)) = tip {
+            let active = source
+                .block_hash(height)
+                .map_err(|err| Error::Source(Box::new(err)))?;
+            if active == Some(block_hash) {
+                break;
+            }
+            tip = match height.checked_sub(1) {
+                Some(height) => {
+                    let rotxn = self.env.read_txn()?;
+                    self.blocks
+                        .try_get(&rotxn, &height)?
+                        .map(|block_hash| (height, block_hash))
+                }
+                None => None,
+            };
+        }
+        Ok(tip)
+    }
+
+    /// Disconnect every block after `fork`, and connect `blocks` instead.
+    /// Returns whether any block was connected.
+    fn update_blocks(
+        &self,
+        fork: Option<(u32, BlockHash)>,
+        blocks: &[WalletBlock],
+    ) -> Result<bool, Error> {
+        let rwtxn = self.env.write_txn()?;
+        let tip = self.blocks.last(&rwtxn)?;
+        if tip == fork && blocks.is_empty() {
+            return Ok(false);
+        }
+        if let Some((height, block_hash)) = fork
+            && self.blocks.try_get(&rwtxn, &height)? != Some(block_hash)
         {
-            let body = chain.archive().get_body(chain_rotxn, block_hash)?;
-            let effects = chain
-                .state()
-                .try_get_block_effects(chain_rotxn, block_hash)?
-                .unwrap_or_default();
+            // Another process synced the wallet
+            return Ok(false);
+        }
+        let keys = self.get_viewing_keys(&rwtxn)?;
+        let (mut shard_tree, mut db_txn, mut rwtxn) =
+            self.get_shard_tree_rw(rwtxn)?;
+        let mut prev_hash = fork.map(|(_, block_hash)| block_hash);
+        let mut height = fork.map_or(0, |(height, _)| height + 1);
+        if tip != fork {
+            while let Some((tip_height, _)) = self.blocks.last(&rwtxn)?
+                && tip_height >= height
+            {
+                self.disconnect_block(&mut rwtxn, tip_height)?;
+            }
+            let checkpoint_id =
+                self.note_commitments.get_checkpoint_id(&rwtxn, prev_hash)?;
+            if !shard_tree.truncate_to_checkpoint(&checkpoint_id)? {
+                return Err(Error::OrchardShardTreeTruncate {
+                    checkpoint: prev_hash,
+                });
+            }
+            // Store the truncated tree before adding checkpoints, since
+            // the sequence numbers of checkpoints are read from the DB
+            rwtxn = Self::put_shard_tree(rwtxn, db_txn, shard_tree)?;
+            (shard_tree, db_txn, rwtxn) = self.get_shard_tree_rw(rwtxn)?;
+        }
+        let first_seq = self.note_commitments.next_checkpoint_seq(&rwtxn)?;
+        let mut is_connected = false;
+        for (checkpoint_seq, block) in (first_seq..).zip(blocks) {
+            if block.prev_hash != prev_hash {
+                break;
+            }
             self.connect_block(
                 &mut rwtxn,
                 &mut shard_tree,
-                keys,
+                &keys,
                 height,
-                block_hash,
-                &body,
-                &effects,
+                block,
             )?;
             let checkpoint_id = orchard::shardtree_db::CheckpointId {
                 pos: shard_tree.max_leaf_position(None)?,
                 seq: checkpoint_seq,
-                tip: Some(block_hash),
+                tip: Some(block.hash),
             };
             let _: bool = shard_tree.checkpoint(checkpoint_id)?;
-            checkpoint_seq += 1;
             height += 1;
+            prev_hash = Some(block.hash);
+            is_connected = true;
         }
-        Self::put_shard_tree(rwtxn, db_txn, shard_tree)
+        Self::put_shard_tree(rwtxn, db_txn, shard_tree)?.commit()?;
+        Ok(is_connected)
     }
 
     /// If `replaces` is specified, then the selection includes at least one of

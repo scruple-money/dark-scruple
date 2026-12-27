@@ -34,8 +34,10 @@ impl SetSeed {
         {
             // Finding the notes of the wallet may take a while
             let seed = self.seed.clone();
-            self.task
-                .start(app, move |app| Ok(app.set_seed_from_mnemonic(&seed)?));
+            self.task.start(app, move |app| {
+                app.client.wallet.set_seed_from_mnemonic(&seed)?;
+                Ok(app.client.sync()?)
+            });
         }
         let _: Option<&()> = self.task.show(ui);
     }

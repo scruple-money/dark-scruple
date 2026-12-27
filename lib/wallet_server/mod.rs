@@ -1,8 +1,7 @@
 //! Lets light wallets use this node, over an HTTP API that is described in
 //! [`types::light`](crate::types::light).
 //!
-//! Everybody gets the same answers, and nothing here can reach the wallet of
-//! the node, so it can be public. Whoever runs it can see who submits a
+//! Everybody gets the same answers, so it can be public. Whoever runs it can see who submits a
 //! transaction, though. Put a proxy with TLS in front of it.
 
 use std::{sync::Arc, time::Duration};

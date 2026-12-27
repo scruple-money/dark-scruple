@@ -5,6 +5,9 @@ pub use typewit;
 
 mod schema;
 
+/// In bytes. Blocks and the mempool can be large.
+pub const MAX_RESPONSE_SIZE: u32 = 64 * 1024 * 1024;
+
 pub mod open_api {
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
@@ -23,9 +26,10 @@ pub mod open_api {
 
 pub mod node {
     use dark_scruple_types::{
-        BlockHash, MainBlockHash, PendingWithdrawal, Transaction, Txid,
-        Withdrawal,
+        BlockHash, DepositAddress, MainBlockHash, PendingWithdrawal,
+        Transaction, Txid, Withdrawal,
         net::{Peer, PeerAddress, PeerConnectionStatus},
+        wallet::ScrupleOutput,
     };
     use jsonrpsee::{core::RpcResult, proc_macros::rpc};
     use l2l_openapi::open_api;
@@ -38,6 +42,16 @@ pub mod node {
     #[open_api]
     #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
     pub trait PrivateRpc {
+        /// Tell scruple miners about a confirmed deposit or proposal output,
+        /// so that they sweep it. Returns the scruple txid of the
+        /// announcement.
+        #[method(name = "announce_scruple_output")]
+        async fn announce_scruple_output(
+            &self,
+            fake_keys: Vec<String>,
+            refund_key: Option<String>,
+        ) -> RpcResult<String>;
+
         /// Connect to a peer
         #[method(name = "connect_peer")]
         async fn connect_peer(&self, addr: PeerAddress) -> RpcResult<()>;
@@ -240,6 +254,14 @@ pub mod node {
         pub block_hash: Option<BlockHash>,
     }
 
+    #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+    pub struct NodeInfo {
+        /// `mainnet`, `testnet` or `devnet`
+        pub network: String,
+        /// Drivechain slot of scruple that this chain is pegged to
+        pub slot: u8,
+    }
+
     /// Withdrawals that scruple can pay together
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
     pub struct WithdrawalBundle {
@@ -269,6 +291,27 @@ pub mod node {
         ),
     )]
     pub trait Rpc {
+        /// Get the scruple address to pay in order to deposit to a deposit
+        /// address of this chain. The refund key is a scruple public key that
+        /// can take back a deposit that miners do not sweep.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "create_deposit_output")]
+        async fn create_deposit_output(
+            &self,
+            address: DepositAddress,
+            refund_key: Option<String>,
+        ) -> RpcResult<ScrupleOutput>;
+
+        /// Get the scruple address to pay in order to propose the next bundle
+        /// of withdrawals. Scruple returns the proposal bond when it pays the
+        /// bundle, if a refund key is specified.
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "create_proposal_output")]
+        async fn create_proposal_output(
+            &self,
+            refund_key: Option<String>,
+        ) -> RpcResult<Option<ScrupleOutput>>;
+
         /// Get the hash of scruple's best block
         #[method(name = "get_best_mainchain_block_hash")]
         async fn get_best_mainchain_block_hash(
@@ -295,12 +338,29 @@ pub mod node {
             height: u32,
         ) -> RpcResult<Option<dark_scruple_types::BlockHash>>;
 
+        /// Get the network that this chain belongs to
+        #[open_api_method(output_schema(ToSchema))]
+        #[method(name = "get_info")]
+        async fn get_info(&self) -> RpcResult<NodeInfo>;
+
+        /// Get all transactions in the mempool
+        #[method(name = "get_mempool")]
+        async fn get_mempool(&self) -> RpcResult<Vec<Transaction>>;
+
         /// Get transaction by txid
         #[method(name = "get_transaction")]
         async fn get_transaction(
             &self,
             txid: Txid,
         ) -> RpcResult<Option<GetTransactionResponse>>;
+
+        /// Get some of the active blocks that start at a height, with
+        /// everything that a wallet needs in order to sync, as postcard in hex
+        #[method(name = "get_wallet_blocks")]
+        async fn get_wallet_blocks(
+            &self,
+            from_height: u32,
+        ) -> RpcResult<String>;
 
         /// Get the current block count
         #[method(name = "getblockcount")]
@@ -334,166 +394,6 @@ pub mod node {
             &self,
             transaction: Transaction,
         ) -> RpcResult<Txid>;
-    }
-}
-
-pub mod wallet {
-    use dark_scruple_types::{
-        DepositAddress, ScrupleAddress, ShieldedAddress, Txid,
-        wallet::{Balance, ScrupleOutput},
-    };
-    use jsonrpsee::{core::RpcResult, proc_macros::rpc};
-    use l2l_openapi::open_api;
-    use serde::{Deserialize, Serialize};
-    use utoipa::ToSchema;
-
-    use crate::open_api;
-
-    /// Where a note comes from
-    #[derive(Clone, Copy, Debug, Deserialize, Serialize, ToSchema)]
-    #[serde(rename_all = "snake_case")]
-    pub enum NoteOrigin {
-        Coinbase,
-        Deposit,
-        Transaction,
-    }
-
-    /// Shielded note that belongs to the wallet
-    #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
-    pub struct WalletNote {
-        /// `None` if the note was not paid to an address, but deposited
-        pub address: Option<ShieldedAddress>,
-        /// `None` if unconfirmed
-        pub height: Option<u32>,
-        pub origin: NoteOrigin,
-        pub txid: Option<Txid>,
-        pub value_grains: u64,
-    }
-
-    #[open_api(ref_schemas[
-        NoteOrigin, ShieldedAddress, Txid,
-    ])]
-    #[rpc(client, server, server_bounds(Self: open_api::RpcServer))]
-    pub trait Rpc {
-        /// Tell scruple miners about a confirmed deposit or proposal output,
-        /// so that they sweep it. Returns the scruple txid of the
-        /// announcement.
-        #[method(name = "announce_scruple_output")]
-        async fn announce_scruple_output(
-            &self,
-            fake_keys: Vec<String>,
-            refund_key: Option<String>,
-        ) -> RpcResult<String>;
-
-        /// Get balance in grains
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "balance")]
-        async fn balance(&self) -> RpcResult<Balance>;
-
-        /// Get the scruple address to pay in order to deposit to a deposit
-        /// address of this chain. The refund key is a scruple public key that
-        /// can take back a deposit that miners do not sweep.
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "create_deposit_output")]
-        async fn create_deposit_output(
-            &self,
-            address: DepositAddress,
-            refund_key: Option<String>,
-        ) -> RpcResult<ScrupleOutput>;
-
-        /// Replace an unconfirmed transaction of the wallet by one that does
-        /// the same, but pays a higher fee
-        #[method(name = "bump_fee")]
-        async fn bump_fee(
-            &self,
-            txid: Txid,
-            fee_grains: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Replace an unconfirmed transaction of the wallet by one that returns
-        /// the funds to the wallet. Any fee that is enough to be relayed can
-        /// cancel a withdrawal while another bundle is waiting to be paid.
-        /// Otherwise, the fee must be higher than that of the transaction.
-        #[method(name = "cancel_transaction")]
-        async fn cancel_transaction(
-            &self,
-            txid: Txid,
-            fee_grains: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Get the scruple address to pay in order to propose the next bundle
-        /// of withdrawals. Scruple returns the proposal bond when it pays the
-        /// bundle, if a refund key is specified.
-        #[open_api_method(output_schema(ToSchema))]
-        #[method(name = "create_proposal_output")]
-        async fn create_proposal_output(
-            &self,
-            refund_key: Option<String>,
-        ) -> RpcResult<Option<ScrupleOutput>>;
-
-        /// Transfer funds to the specified address
-        #[method(name = "create_transfer")]
-        async fn create_transfer(
-            &self,
-            dest: ShieldedAddress,
-            value_grains: u64,
-            fee_grains: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Burn funds in order to withdraw them to a scruple address.
-        /// The address and the amount are public.
-        #[method(name = "create_withdrawal")]
-        async fn create_withdrawal(
-            &self,
-            scruple_address: ScrupleAddress,
-            amount_grains: u64,
-            fee_grains: u64,
-        ) -> RpcResult<Txid>;
-
-        /// Generate a mnemonic seed phrase
-        #[method(name = "generate_mnemonic")]
-        async fn generate_mnemonic(&self) -> RpcResult<String>;
-
-        /// Get the deposit addresses that were given out, oldest first
-        #[method(name = "get_deposit_addresses")]
-        async fn get_deposit_addresses(&self)
-        -> RpcResult<Vec<DepositAddress>>;
-
-        /// Get a new address
-        #[method(name = "get_new_address")]
-        async fn get_new_address(&self) -> RpcResult<ShieldedAddress>;
-
-        /// Get a new address for a deposit from scruple. The address and the
-        /// amount of a deposit are public, so each address should be used only
-        /// once.
-        #[method(name = "get_new_deposit_address")]
-        async fn get_new_deposit_address(&self) -> RpcResult<DepositAddress>;
-
-        /// Get wallet addresses, oldest first
-        #[method(name = "get_wallet_addresses")]
-        async fn get_wallet_addresses(&self)
-        -> RpcResult<Vec<ShieldedAddress>>;
-
-        /// Get the confirmed unspent notes of the wallet
-        #[method(name = "get_wallet_notes")]
-        async fn get_wallet_notes(&self) -> RpcResult<Vec<WalletNote>>;
-
-        /// Get the notes that unconfirmed transactions pay to the wallet
-        #[method(name = "get_wallet_notes_unconfirmed")]
-        async fn get_wallet_notes_unconfirmed(
-            &self,
-        ) -> RpcResult<Vec<WalletNote>>;
-
-        /// Start or stop merge-mining
-        #[method(name = "set_mining")]
-        async fn set_mining(&self, enabled: bool) -> RpcResult<()>;
-
-        /// Set the wallet seed from a mnemonic seed phrase
-        #[method(name = "set_seed_from_mnemonic")]
-        async fn set_seed_from_mnemonic(
-            &self,
-            mnemonic: String,
-        ) -> RpcResult<()>;
     }
 }
 

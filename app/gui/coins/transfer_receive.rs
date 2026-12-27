@@ -45,7 +45,7 @@ impl Transfer {
             self.dest.clear();
             self.amount.clear();
             self.task.start(app, move |app| {
-                let txid = app.send(Some(payment), None, fee)?;
+                let txid = app.client.send(Some(payment), None, fee)?;
                 Ok(format!("Sent transaction {txid}"))
             });
         }
@@ -63,13 +63,13 @@ impl Receive {
     fn new(app: Option<&App>) -> Self {
         // The address is generated later, if there is no seed yet
         let address = app
-            .filter(|app| app.wallet.has_seed().unwrap_or(false))
+            .filter(|app| app.client.wallet.has_seed().unwrap_or(false))
             .map(Self::get_last_address);
         Self { address }
     }
 
     fn get_last_address(app: &App) -> anyhow::Result<ShieldedAddress> {
-        Ok(app.wallet.get_or_generate_last_address()?)
+        Ok(app.client.wallet.get_or_generate_last_address()?)
     }
 
     fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
@@ -88,8 +88,11 @@ impl Receive {
             }
         }
         if ui.button("generate").clicked() {
-            *address =
-                app.wallet.get_new_address().map_err(anyhow::Error::from);
+            *address = app
+                .client
+                .wallet
+                .get_new_address()
+                .map_err(anyhow::Error::from);
         }
     }
 }

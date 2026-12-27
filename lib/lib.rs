@@ -8,7 +8,6 @@ pub mod db;
 mod frost_redpallas;
 pub mod mainchain;
 pub mod mempool;
-pub mod miner;
 pub mod net;
 pub mod node;
 pub mod pool;

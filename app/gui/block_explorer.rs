@@ -1,65 +1,71 @@
 use dark_scruple::{
-    archive,
     consensus::MAX_BODY_SIZE,
-    types::{Amount, Block},
+    types::{Amount, Block, BlockHash},
+};
+use dark_scruple_app_rpc_api::{
+    node::{RpcClient as _, get_block::RpcClient as _},
+    typewit::const_marker::Bool,
 };
 use eframe::egui;
 
 use crate::app::App;
 
-use super::util::{show_amount, show_size};
+use super::util::{Task, show_amount, show_size};
 
+#[derive(Default)]
 pub struct BlockExplorer {
-    height: u32,
-    /// Avoids reading the block for each frame
-    block: Option<Block>,
+    /// `None` to follow the tip
+    height: Option<u32>,
+    /// Height of the shown block, and the tip when it was requested
+    requested: Option<(u32, BlockHash)>,
+    block: Task<Option<Block>>,
 }
 
-fn get_block(app: &App, height: u32) -> Result<Option<Block>, archive::Error> {
-    let chain = app.node.chain();
-    let rotxn = chain.env().read_txn()?;
-    match chain.state().try_get_block_hash(&rotxn, height) {
-        Ok(Some(hash)) => chain.archive().try_get_block(&rotxn, hash),
-        Ok(None) | Err(_) => Ok(None),
-    }
+fn get_block(app: &App, height: u32) -> anyhow::Result<Option<Block>> {
+    let node = &app.client.node;
+    let block = node.wait(async {
+        match node.client.get_block_hash(height).await? {
+            Some(hash) => node.client.get_block(hash, Bool::<false>).await,
+            None => Ok(None),
+        }
+    })?;
+    Ok(block)
 }
 
 impl BlockExplorer {
-    pub fn new(height: u32) -> Self {
-        Self {
-            height,
-            block: None,
-        }
-    }
-
     pub fn show(&mut self, app: Option<&App>, ui: &mut egui::Ui) {
         let Some(app) = app else {
             return;
         };
-        let max_height = app.node.try_get_height().ok().flatten().unwrap_or(0);
         ui.heading("Block");
+        let Some((max_height, tip_hash)) =
+            app.status().and_then(|status| status.tip)
+        else {
+            ui.label("No blocks");
+            return;
+        };
+        let mut height = self.height.unwrap_or(max_height).min(max_height);
         ui.horizontal(|ui| {
-            if ui.button("<").clicked() && self.height > 0 {
-                self.height -= 1;
+            if ui.button("<").clicked() && height > 0 {
+                height -= 1;
+                self.height = Some(height);
             }
-            ui.monospace(format!("{}", self.height));
-            if ui.button(">").clicked() && self.height < max_height {
-                self.height += 1;
+            ui.monospace(format!("{height}"));
+            if ui.button(">").clicked() && height < max_height {
+                height += 1;
+                self.height = Some(height);
             }
             if ui.button("latest").clicked() {
-                self.height = max_height;
+                height = max_height;
+                self.height = None;
             }
         });
-        let is_current = self.block.as_ref().is_some_and(|block| {
-            let chain = app.node.chain();
-            chain.env().read_txn().ok().and_then(|rotxn| {
-                chain.try_get_active_height(&rotxn, block.hash()).ok()?
-            }) == Some(self.height)
-        });
-        if !is_current {
-            self.block = get_block(app, self.height).ok().flatten();
+        let request = (height, tip_hash);
+        if self.requested != Some(request) {
+            self.requested = Some(request);
+            self.block.start(app, move |app| get_block(app, height));
         }
-        let Some(block) = &self.block else {
+        let Some(Some(block)) = self.block.show(ui) else {
             return;
         };
         let Block { header, body, .. } = block;
