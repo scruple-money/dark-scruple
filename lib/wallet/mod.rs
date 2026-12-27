@@ -22,8 +22,9 @@ use tokio_stream::{StreamMap, wrappers::WatchStream};
 use crate::{
     db::{IncompatibleVersion, MIN_DB_VERSION, MIN_WALLET_DB_VERSION},
     types::{
-        Amount, AmountOverflowError, BlockHash, DepositAddress, Transaction,
-        Txid, UnsignedTransaction, VERSION, Version, Withdrawal, authorization,
+        Amount, AmountOverflowError, BlockHash, DepositAddress, Hash,
+        Transaction, Txid, UnsignedTransaction, VERSION, Version, Withdrawal,
+        authorization,
         orchard::{self, ShardTree, ShardTreeDb, ShardTreeDbTxn},
         wallet::Balance,
     },
@@ -125,10 +126,9 @@ pub struct Wallet {
     addresses: DatabaseUnique<U32<BigEndian>, SerdeBincode<orchard::Address>>,
     /// Blocks that the wallet is synced to
     blocks: DatabaseUnique<U32<BigEndian>, SerdeBincode<BlockHash>>,
-    /// Accounts by their deposit address, including those that were not given
-    /// out yet
-    deposit_accounts:
-        DatabaseUnique<SerdeBincode<DepositAddress>, U32<BigEndian>>,
+    /// Accounts by the `pk_d` of their deposit address, including those that
+    /// were not given out yet
+    deposit_accounts: DatabaseUnique<SerdeBincode<Hash>, U32<BigEndian>>,
     /// First account whose deposit address was not given out yet
     next_deposit_account: DatabaseUnique<UnitKey, U32<BigEndian>>,
     note_commitments: ShardTreeDb<WalletEnv>,
@@ -233,9 +233,9 @@ impl Wallet {
             DatabaseUnique::create(&env, &mut rwtxn, "unconfirmed_spends")?;
         let payments = DatabaseUnique::create(&env, &mut rwtxn, "payments")?;
         if old_version.is_some_and(|version| version < MIN_DB_VERSION) {
-            // The notes belong to a blockchain that was replaced, and their
-            // encoding changed. Keep the seed and the addresses. Syncing
-            // disconnects the old blocks.
+            // The encoding of notes changed, and the blockchain may have been
+            // replaced. Keep the seed and the addresses, and sync again.
+            blocks.clear(&mut rwtxn)?;
             notes.clear(&mut rwtxn)?;
             spent_notes.clear(&mut rwtxn)?;
             unconfirmed_notes.clear(&mut rwtxn)?;
@@ -451,11 +451,10 @@ impl Wallet {
                 .map_err(|_| Error::TooManyAddresses)?;
         while account < next_account.saturating_add(DEPOSIT_LOOKAHEAD) {
             let fvk = self.get_full_viewing_key(rwtxn, account)?;
-            self.deposit_accounts.put(
-                rwtxn,
-                &DepositAddress::from_fvk(&fvk),
-                &account,
-            )?;
+            let pk_d = DepositAddress::from_fvk(&fvk)
+                .as_pk_d()
+                .expect("the diversifier is zero");
+            self.deposit_accounts.put(rwtxn, &pk_d, &account)?;
             account += 1;
         }
         Ok(())
@@ -486,7 +485,9 @@ impl Wallet {
             .deposit_accounts
             .iter(&rotxn)?
             .filter(|(_, account)| Ok(*account < next_account))
-            .map(|(address, account)| Ok((account, address)))
+            .map(|(pk_d, account)| {
+                Ok((account, DepositAddress::from_pk_d(pk_d)))
+            })
             .collect()?;
         addresses.sort_unstable();
         Ok(addresses.into_iter().map(|(_, address)| address).collect())
@@ -570,6 +571,24 @@ impl Wallet {
         Ok(())
     }
 
+    /// The account that owns the note of a deposit
+    fn find_deposit_account(
+        &self,
+        rotxn: &RoTxn,
+        keys: &ViewingKeys,
+        address: &DepositAddress,
+        note: &orchard::Note,
+    ) -> Result<Option<u32>, Error> {
+        if let Some(pk_d) = address.as_pk_d()
+            && let Some(account) =
+                self.deposit_accounts.try_get(rotxn, &pk_d)?
+        {
+            return Ok(Some(account));
+        }
+        let is_ours = keys.fvk.scope_for_address(&note.recipient().0).is_some();
+        Ok(is_ours.then_some(MAIN_ACCOUNT))
+    }
+
     fn connect_block<'a>(
         &self,
         rwtxn: &mut RwTxn<'a>,
@@ -591,7 +610,8 @@ impl Wallet {
         for credited in deposits {
             let note = credited.note().ok_or(Error::InvalidDeposit)?;
             let address = credited.deposit.address;
-            let account = self.deposit_accounts.try_get(rwtxn, &address)?;
+            let account =
+                self.find_deposit_account(rwtxn, keys, &address, &note)?;
             let position = Position::from(next_position);
             Self::append_note(
                 shard_tree,
@@ -614,8 +634,9 @@ impl Wallet {
                     position: orchard::PositionWrapper(position),
                 },
             )?;
-            let next_account = self.next_deposit_account.get(rwtxn, &())?;
-            if account >= next_account {
+            if account != MAIN_ACCOUNT
+                && account >= self.next_deposit_account.get(rwtxn, &())?
+            {
                 self.watch_deposit_accounts(rwtxn, account + 1)?;
             }
         }
@@ -810,7 +831,7 @@ impl Wallet {
             self.get_shard_tree_rw(rwtxn)?;
         let mut prev_hash = fork.map(|(_, block_hash)| block_hash);
         let mut height = fork.map_or(0, |(height, _)| height + 1);
-        if tip != fork {
+        if tip != fork || fork.is_none() {
             while let Some((tip_height, _)) = self.blocks.last(&rwtxn)?
                 && tip_height >= height
             {

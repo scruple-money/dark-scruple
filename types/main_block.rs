@@ -5,7 +5,9 @@ use std::str::FromStr;
 
 use borsh::{BorshDeserialize, BorshSerialize};
 use bytemuck::TransparentWrapper as _;
+use scruple::drivechain::{DEST_LEN, DepositDest, pad_deposit_dest};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_with::{DeserializeAs as _, SerializeAs as _};
 use thiserror::Error;
 use utoipa::ToSchema;
 
@@ -112,12 +114,11 @@ impl Serialize for ScrupleAddress {
     }
 }
 
-/// The destination of a deposit: the 32 bytes that a scruple deposit key
-/// (`DC_D`) carries. It is the `pk_d` of an Orchard address that uses the
-/// fixed diversifier [`DepositAddress::DIVERSIFIER`].
+/// The destination of a deposit, as a scruple deposit key (`DC_D`) carries it:
+/// the `pk_d` and the diversifier of an Orchard address, followed by zeros.
 ///
-/// Scruple can only carry 32 bytes, so the diversifier cannot vary. A wallet
-/// that wants unlinkable deposit addresses must use a different key for each.
+/// Older deposit addresses are only a `pk_d`. That is the same as using the
+/// diversifier zero.
 #[derive(
     BorshDeserialize,
     BorshSerialize,
@@ -132,38 +133,75 @@ impl Serialize for ScrupleAddress {
 )]
 #[repr(transparent)]
 #[schema(value_type = String)]
-pub struct DepositAddress(pub Hash);
+pub struct DepositAddress(pub DepositDest);
+
+#[derive(Debug, Error)]
+pub enum ParseDepositAddressError {
+    #[error(transparent)]
+    Address(#[from] crate::Bech32DecodeError),
+    #[error(transparent)]
+    Hex(#[from] const_hex::FromHexError),
+    #[error("a deposit address in hex must have 32 or {DEST_LEN} bytes")]
+    WrongSize,
+}
 
 impl DepositAddress {
-    pub const DIVERSIFIER: [u8; 11] = [0; 11];
+    const DIVERSIFIER_END: usize = 32 + 11;
 
-    /// The deposit address for a full viewing key
+    /// The address with the diversifier zero
+    pub fn from_pk_d(pk_d: Hash) -> Self {
+        Self(pad_deposit_dest(&pk_d).expect("it fits"))
+    }
+
+    /// The `pk_d`, if the diversifier is zero
+    pub fn as_pk_d(&self) -> Option<Hash> {
+        let (pk_d, rest) = self.0.split_first_chunk()?;
+        rest.iter().all(|byte| *byte == 0).then_some(*pk_d)
+    }
+
+    /// The deposit address with the diversifier zero for a full viewing key
     pub fn from_fvk(fvk: &crate::orchard::FullViewingKey) -> Self {
-        let diversifier =
-            ::orchard::keys::Diversifier::from_bytes(Self::DIVERSIFIER);
-        let raw = fvk
-            .address(diversifier, crate::orchard::Scope::External)
-            .to_raw_address_bytes();
-        let mut pk_d = [0; 32];
-        pk_d.copy_from_slice(&raw[11..]);
-        Self(pk_d)
+        let diversifier = ::orchard::keys::Diversifier::from_bytes([0; 11]);
+        let address = fvk.address(diversifier, crate::orchard::Scope::External);
+        crate::ShieldedAddress(address).into()
     }
 
     /// The Orchard address that deposits are paid to.
-    /// `None` if this is not a valid `pk_d`.
+    /// `None` if this is not a valid address.
     pub fn shielded_address(&self) -> Option<crate::orchard::Address> {
+        let (address, padding) = self.0.split_at(Self::DIVERSIFIER_END);
+        if padding.iter().any(|byte| *byte != 0) {
+            return None;
+        }
+        let (pk_d, diversifier) = address.split_at(32);
         let mut raw = [0; 43];
-        raw[..11].copy_from_slice(&Self::DIVERSIFIER);
-        raw[11..].copy_from_slice(&self.0);
+        raw[..11].copy_from_slice(diversifier);
+        raw[11..].copy_from_slice(pk_d);
         ::orchard::Address::from_raw_address_bytes(&raw)
             .into_option()
             .map(crate::orchard::Address::wrap)
     }
 }
 
+impl From<crate::ShieldedAddress> for DepositAddress {
+    fn from(address: crate::ShieldedAddress) -> Self {
+        let raw = address.0.to_raw_address_bytes();
+        let mut dest = [0; DEST_LEN];
+        dest[..32].copy_from_slice(&raw[11..]);
+        dest[32..Self::DIVERSIFIER_END].copy_from_slice(&raw[..11]);
+        Self(dest)
+    }
+}
+
 impl std::fmt::Display for DepositAddress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.pad(&const_hex::encode(self.0))
+        if let Some(pk_d) = self.as_pk_d() {
+            f.pad(&const_hex::encode(pk_d))
+        } else if let Some(address) = self.shielded_address() {
+            f.pad(&address.bech32_encode())
+        } else {
+            f.pad(&const_hex::encode(self.0))
+        }
     }
 }
 
@@ -174,10 +212,19 @@ impl std::fmt::Debug for DepositAddress {
 }
 
 impl FromStr for DepositAddress {
-    type Err = const_hex::FromHexError;
+    type Err = ParseDepositAddressError;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        const_hex::FromHex::from_hex(s).map(Self)
+        if s.starts_with("ds1") {
+            return Ok(s.parse::<crate::ShieldedAddress>()?.into());
+        }
+        let bytes = const_hex::decode(s)?;
+        if let Ok(pk_d) = Hash::try_from(bytes.as_slice()) {
+            return Ok(Self::from_pk_d(pk_d));
+        }
+        DepositDest::try_from(bytes)
+            .map(Self)
+            .map_err(|_| ParseDepositAddressError::WrongSize)
     }
 }
 
@@ -186,8 +233,13 @@ impl<'de> Deserialize<'de> for DepositAddress {
     where
         D: Deserializer<'de>,
     {
-        crate::util::serde::hexstr_human_readable::deserialize(deserializer)
-            .map(Self)
+        if deserializer.is_human_readable() {
+            <String as Deserialize>::deserialize(deserializer)?
+                .parse()
+                .map_err(serde::de::Error::custom)
+        } else {
+            serde_with::Bytes::deserialize_as(deserializer).map(Self)
+        }
     }
 }
 
@@ -196,7 +248,11 @@ impl Serialize for DepositAddress {
     where
         S: Serializer,
     {
-        crate::util::serde::hexstr_human_readable::serialize(self.0, serializer)
+        if serializer.is_human_readable() {
+            serializer.collect_str(self)
+        } else {
+            serde_with::Bytes::serialize_as(&self.0, serializer)
+        }
     }
 }
 
@@ -289,7 +345,7 @@ impl PendingWithdrawal {
 mod tests {
     use bytemuck::TransparentWrapper as _;
 
-    use super::{Deposit, DepositAddress};
+    use super::{DEST_LEN, Deposit, DepositAddress};
     use crate::{
         Amount, MainBlockHash,
         orchard::{Address, FullViewingKey, SpendingKey},
@@ -333,15 +389,61 @@ mod tests {
     }
 
     #[test]
+    fn deposit_addresses_carry_whole_addresses() {
+        let fvk = fvk();
+        let address = Address::wrap(
+            fvk.address_at(5u32, crate::orchard::Scope::External),
+        );
+        let deposit_address: DepositAddress =
+            address.to_string().parse().unwrap();
+        assert_eq!(deposit_address.shielded_address(), Some(address));
+        assert_eq!(deposit_address.as_pk_d(), None);
+        assert_eq!(deposit_address.to_string(), address.to_string());
+        let deposit = Deposit {
+            address: deposit_address,
+            value: Amount::from_grains(1),
+        };
+        let note = deposit.note(MainBlockHash([1; 32]), 0).unwrap();
+        assert_eq!(
+            Address::wrap(*Address::peel_ref(&note.recipient())),
+            address
+        );
+
+        let mut padded = deposit_address;
+        padded.0[DEST_LEN - 1] = 1;
+        assert_eq!(padded.shielded_address(), None);
+
+        let old = DepositAddress::from_fvk(&fvk);
+        assert_eq!(old.to_string().len(), 64);
+        for address in [deposit_address, padded, old] {
+            assert_eq!(
+                address.to_string().parse::<DepositAddress>().unwrap(),
+                address
+            );
+            let json = serde_json::to_string(&address).unwrap();
+            assert_eq!(
+                serde_json::from_str::<DepositAddress>(&json).unwrap(),
+                address
+            );
+            let bytes = postcard::to_allocvec(&address).unwrap();
+            assert_eq!(
+                postcard::from_bytes::<DepositAddress>(&bytes).unwrap(),
+                address
+            );
+        }
+        assert!("00".repeat(33).parse::<DepositAddress>().is_err());
+    }
+
+    #[test]
     fn deposits_to_invalid_addresses_have_no_note() {
         let deposit = Deposit {
-            address: DepositAddress([0xff; 32]),
+            address: DepositAddress([0xff; DEST_LEN]),
             value: Amount::from_grains(1),
         };
         assert!(deposit.note(MainBlockHash([1; 32]), 0).is_none());
         // The identity is not a valid `pk_d`
         let deposit = Deposit {
-            address: DepositAddress([0; 32]),
+            address: DepositAddress([0; DEST_LEN]),
             ..deposit
         };
         assert!(deposit.note(MainBlockHash([1; 32]), 0).is_none());

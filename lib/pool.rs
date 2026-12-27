@@ -573,7 +573,7 @@ mod tests {
             deposits: vec![
                 deposit(wallet.get_new_deposit_address().unwrap()),
                 // Not a valid address, so it is not credited
-                deposit(DepositAddress([0xff; 32])),
+                deposit(DepositAddress([0xff; 74])),
             ],
             payouts: Vec::new(),
         };

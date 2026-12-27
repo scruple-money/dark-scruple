@@ -64,6 +64,35 @@ fn addresses() {
     ));
 }
 
+/// Deposits can also be paid to the addresses of shielded payments
+#[test]
+fn deposits_to_any_address() {
+    let test = TestChain::new();
+    let wallet = test.new_wallet("wallet", 1);
+    for address in [
+        wallet.get_new_address().unwrap(),
+        wallet.get_address(7).unwrap(),
+    ] {
+        let events = MainEvents {
+            deposits: vec![Deposit {
+                address: address.into(),
+                value: Amount::from_grains(5_000),
+            }],
+            payouts: Vec::new(),
+        };
+        test.try_mine(events, Coinbase::default(), Vec::new())
+            .unwrap();
+    }
+    let restored = test.new_wallet("restored", 1);
+    for wallet in [&wallet, &restored] {
+        wallet.sync(&test.chain).unwrap();
+        assert_eq!(balance(wallet).0, 10_000);
+    }
+    let stranger = test.new_wallet("stranger", 2);
+    stranger.sync(&test.chain).unwrap();
+    assert_eq!(balance(&stranger).0, 0);
+}
+
 /// Deposits must be found after restoring a wallet from its seed, although the
 /// new wallet does not know which addresses were given out
 #[test]
@@ -453,7 +482,7 @@ fn upgrade_keeps_the_seed() {
         let mut rwtxn = wallet.env.write_txn().unwrap();
         let old_version = crate::types::Version {
             major: 0,
-            minor: 22,
+            minor: 27,
             patch: 0,
         };
         wallet._version.put(&mut rwtxn, &(), &old_version).unwrap();
@@ -464,6 +493,9 @@ fn upgrade_keeps_the_seed() {
     let wallet = open();
     assert!(wallet.get_notes().unwrap().is_empty());
     assert_eq!(wallet.get_deposit_addresses().unwrap(), addresses);
+    // The blockchain may also be the same
+    wallet.sync(&old_chain.chain).unwrap();
+    assert_eq!(balance(&wallet).0, 7000);
     let new_chain = TestChain::new();
     new_chain
         .try_mine(deposit(&wallet, 9000), Coinbase::default(), vec![])

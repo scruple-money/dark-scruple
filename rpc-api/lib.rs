@@ -287,8 +287,8 @@ pub mod node {
         ),
     )]
     pub trait Rpc {
-        /// Get the scruple address to pay in order to deposit to a deposit
-        /// address of this chain. The refund key is a scruple public key that
+        /// Get the scruple address to pay in order to deposit to a shielded
+        /// or deposit address of this chain. The refund key is a scruple public key that
         /// can take back a deposit that miners do not sweep.
         #[open_api_method(output_schema(ToSchema))]
         #[method(name = "create_deposit_output")]

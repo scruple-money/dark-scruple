@@ -90,7 +90,8 @@ pub enum PegCommand {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Get the scruple address to pay in order to deposit to a deposit address
+    /// Get the scruple address to pay in order to deposit to a shielded or
+    /// deposit address
     CreateDepositOutput {
         address: DepositAddress,
         /// Scruple public key that can take back a deposit that is not swept
@@ -104,6 +105,9 @@ pub enum PegCommand {
         #[arg(long)]
         refund_key: Option<String>,
     },
+    /// Convert a shielded or deposit address to the hex that
+    /// `scruple drivechain deposit --dest` takes. Does not need a node.
+    DepositDest { address: DepositAddress },
     /// Get the bundle of withdrawals that should be proposed to scruple next
     NextWithdrawalBundle,
     /// List withdrawals that scruple did not pay yet, oldest first
@@ -262,6 +266,13 @@ where
             PegCommand::CreateProposalOutput { refund_key } => {
                 let res = rpc_client.create_proposal_output(refund_key).await?;
                 serde_json::to_string_pretty(&res)?
+            }
+            PegCommand::DepositDest { address } => {
+                anyhow::ensure!(
+                    address.shielded_address().is_some(),
+                    "nobody could spend a deposit to this address"
+                );
+                const_hex::encode(address.0)
             }
             PegCommand::NextWithdrawalBundle => {
                 let res = rpc_client.next_withdrawal_bundle().await?;

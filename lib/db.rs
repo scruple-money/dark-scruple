@@ -74,10 +74,10 @@ pub struct IncompatibleVersion {
 }
 
 /// The oldest version whose databases can be used.
-/// 0.27.0 has shorter headers, and only keeps some note commitment trees.
+/// 0.28.0 has deposits to any address.
 pub const MIN_DB_VERSION: crate::types::Version = crate::types::Version {
     major: 0,
-    minor: 27,
+    minor: 28,
     patch: 0,
 };
 

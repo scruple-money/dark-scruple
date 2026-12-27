@@ -348,7 +348,7 @@ impl MainChain {
     ) -> Result<Value, Error> {
         let mut params = json!({
             "slot": self.slot(),
-            "dest": address.to_string(),
+            "dest": const_hex::encode(address.0),
         });
         if let Some(refund_key) = refund_key {
             params["refund_key"] = refund_key.into();
@@ -392,7 +392,7 @@ mod tests {
             json!({
                 "kind": "deposit",
                 "slot": slot,
-                "dest": const_hex::encode([slot; 32]),
+                "dest": const_hex::encode([slot; 74]),
                 "amount": value,
             })
         };
@@ -413,7 +413,7 @@ mod tests {
         assert_eq!(
             main_block.deposits,
             [Deposit {
-                address: DepositAddress([0; 32]),
+                address: DepositAddress([0; 74]),
                 value: Amount::from_grains(2),
             }]
         );
