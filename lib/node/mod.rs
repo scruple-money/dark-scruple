@@ -31,7 +31,6 @@ pub struct Config {
     pub bind_addr: SocketAddr,
     pub main_chain: mainchain::Source,
     pub add_peers: HashSet<PeerAddress>,
-    pub server_names: HashSet<String>,
 }
 
 /// A long-running task that stopped with an error
@@ -173,7 +172,6 @@ impl Node {
             bind_addr,
             main_chain,
             add_peers,
-            server_names,
         } = config;
         let env_path = datadir.join("data.mdb");
         std::fs::create_dir_all(&env_path)?;
@@ -207,13 +205,8 @@ impl Node {
             unsafe { Env::open(&env_open_opts, &env_path) }?
         };
         let chain = Chain::new(env, main_chain)?;
-        let (net, peer_info_rx, dial_known_peers_handle) = Net::new(
-            runtime.handle(),
-            chain.clone(),
-            bind_addr,
-            add_peers,
-            server_names,
-        )?;
+        let (net, peer_info_rx, dial_known_peers_handle) =
+            Net::new(runtime.handle(), chain.clone(), bind_addr, add_peers)?;
         let net_task = runtime.spawn(supervise(
             "Net",
             net_task::run(net.clone(), peer_info_rx),

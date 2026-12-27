@@ -43,6 +43,13 @@ fn addresses() {
     assert_ne!(first, second);
     assert_eq!(wallet.get_or_generate_last_address().unwrap(), second);
     assert_eq!(wallet.get_addresses().unwrap(), [first, second]);
+    for _ in 0..2 {
+        assert_eq!(wallet.get_address(0).unwrap(), first);
+        assert_eq!(wallet.get_address(1).unwrap(), second);
+    }
+    assert_eq!(wallet.get_addresses().unwrap(), [first, second]);
+    let restored = test.new_wallet("restored", 1);
+    assert_eq!(restored.get_address(1).unwrap(), second);
 
     let deposit_addresses: Vec<_> = (0..3)
         .map(|_| wallet.get_new_deposit_address().unwrap())

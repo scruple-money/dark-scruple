@@ -219,20 +219,21 @@ pub enum Command {
         #[arg(long)]
         fee_grains: u64,
     },
+    /// Generate a mnemonic seed phrase, without storing it
+    GenerateMnemonic,
+    /// Get the address with the specified index, which is always the same for
+    /// a seed. One is enough, but nobody can tell that two of them belong to
+    /// the same wallet.
+    GetAddress { index: u32 },
+    /// Get wallet addresses that were given out, by index
+    GetAddresses,
     /// Get the deposit addresses that were given out, oldest first
     GetDepositAddresses,
-    /// Get a new address
-    GetNewAddress,
     /// Get a new address for a single deposit from scruple
     GetNewDepositAddress,
-    /// Get wallet addresses, oldest first
-    GetWalletAddresses,
-    /// Get the confirmed unspent notes of the wallet
-    GetWalletNotes,
-    /// Get the notes that unconfirmed transactions pay to the wallet
-    GetWalletNotesUnconfirmed,
-    /// Set the wallet seed from 16 to 32 bytes of entropy, in hex
-    SetSeedFromEntropy { entropy: String },
+    /// Get the unspent notes of the wallet. The height of unconfirmed ones is
+    /// null.
+    GetNotes,
     /// Set the wallet seed from a mnemonic seed phrase
     SetSeedFromMnemonic { mnemonic: String },
 }
@@ -271,6 +272,11 @@ impl NoteView {
             value_grains: value.to_grains(),
         }
     }
+}
+
+pub fn generate_mnemonic() -> String {
+    bip39::Mnemonic::new(bip39::MnemonicType::Words12, bip39::Language::English)
+        .to_string()
 }
 
 /// Handle a command, returning CLI output. Blocks.
@@ -316,51 +322,38 @@ pub fn handle_command(
                 .send(None, Some(withdrawal), Amount::from_grains(fee_grains))?
                 .to_string()
         }
+        Command::GenerateMnemonic => generate_mnemonic(),
         Command::GetDepositAddresses => {
             serde_json::to_string_pretty(&wallet.get_deposit_addresses()?)?
         }
-        Command::GetNewAddress => wallet.get_new_address()?.to_string(),
+        Command::GetAddress { index } => wallet.get_address(index)?.to_string(),
         Command::GetNewDepositAddress => {
             wallet.get_new_deposit_address()?.to_string()
         }
-        Command::GetWalletAddresses => {
+        Command::GetAddresses => {
             serde_json::to_string_pretty(&wallet.get_addresses()?)?
         }
-        Command::GetWalletNotes => {
+        Command::GetNotes => {
             client.sync()?;
-            let notes: Vec<_> = wallet
-                .get_notes()?
-                .into_iter()
-                .map(|note| {
-                    NoteView::new(
-                        note.note.recipient(),
-                        note.note.value(),
-                        Some(note.height),
-                        note.origin,
-                    )
-                })
-                .collect();
-            serde_json::to_string_pretty(&notes)?
-        }
-        Command::GetWalletNotesUnconfirmed => {
-            client.sync()?;
-            let notes: Vec<_> = wallet
-                .get_unconfirmed_notes()?
-                .into_iter()
-                .map(|note| {
+            let confirmed = wallet.get_notes()?.into_iter().map(|note| {
+                NoteView::new(
+                    note.note.recipient(),
+                    note.note.value(),
+                    Some(note.height),
+                    note.origin,
+                )
+            });
+            let unconfirmed =
+                wallet.get_unconfirmed_notes()?.into_iter().map(|note| {
                     NoteView::new(
                         note.note.recipient(),
                         note.note.value(),
                         None,
                         NoteOrigin::Transaction(note.txid),
                     )
-                })
-                .collect();
+                });
+            let notes: Vec<_> = confirmed.chain(unconfirmed).collect();
             serde_json::to_string_pretty(&notes)?
-        }
-        Command::SetSeedFromEntropy { entropy } => {
-            wallet.set_seed_from_entropy(&const_hex::decode(entropy)?)?;
-            String::default()
         }
         Command::SetSeedFromMnemonic { mnemonic } => {
             wallet.set_seed_from_mnemonic(&mnemonic)?;

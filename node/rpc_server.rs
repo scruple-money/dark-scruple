@@ -143,10 +143,6 @@ impl rpc_api::node::PrivateRpcServer for RpcServerImpl<true> {
         })
         .await
     }
-
-    async fn stop(&self) {
-        std::process::exit(0);
-    }
 }
 
 #[async_trait]

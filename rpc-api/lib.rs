@@ -72,10 +72,6 @@ pub mod node {
         /// Remove a tx from the mempool
         #[method(name = "remove_from_mempool")]
         async fn remove_from_mempool(&self, txid: Txid) -> RpcResult<()>;
-
-        /// Stop the node
-        #[method(name = "stop")]
-        async fn stop(&self);
     }
 
     #[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]

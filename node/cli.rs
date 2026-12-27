@@ -29,7 +29,6 @@ pub struct Config {
     pub pool: Option<pool::Config>,
     pub private_rpc_addr: SocketAddr,
     pub rpc_addr: SocketAddr,
-    pub server_names: HashSet<String>,
     /// Where to serve light wallets, if at all
     pub wallet_server: Option<String>,
 }
@@ -50,7 +49,6 @@ impl Config {
             pool,
             private_rpc_addr,
             rpc_addr,
-            server_names,
             wallet_server,
         } = self;
         let add_peers = std::fmt::from_fn(|f| {
@@ -74,7 +72,6 @@ impl Config {
             pool = pool.as_ref().map(tracing::field::debug),
             %private_rpc_addr,
             %rpc_addr,
-            ?server_names,
             wallet_server,
             msg,
         )
@@ -216,10 +213,6 @@ pub struct Cli {
     /// Socket address to host the RPC server
     #[arg(default_value_t = DEFAULT_RPC_ADDR, long, short)]
     rpc_addr: SocketAddr,
-    /// Host name used by the p2p server.
-    /// This option can be specified multiple times.
-    #[arg(long = "server-name")]
-    server_names: Vec<String>,
     /// Data directory of the scruple node, which contains the RPC cookie.
     /// Defaults to the data directory of scruple's mainnet.
     #[arg(long)]
@@ -297,7 +290,6 @@ impl Cli {
             ),
             private_rpc_addr: self.private_rpc_addr,
             rpc_addr: self.rpc_addr,
-            server_names: HashSet::from_iter(self.server_names),
             wallet_server: self.wallet_server,
         })
     }

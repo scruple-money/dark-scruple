@@ -29,7 +29,57 @@ fn parse_transaction(
 
 #[derive(Clone, Debug, Subcommand)]
 #[command(arg_required_else_help(true))]
-pub enum NodeCommand {
+pub enum BlockchainCommand {
+    /// Get the block with specified block hash, if it exists
+    GetBlock {
+        block_hash: BlockHash,
+        verbose: Option<bool>,
+    },
+    /// Get the current block count
+    GetBlockcount,
+    /// Get the block hash at the specified height in the active chain, if it
+    /// exists
+    GetBlockHash { height: u32 },
+    /// Get the network and the slot that this chain belongs to
+    GetInfo,
+    /// Get transaction by txid
+    GetTransaction { txid: Txid },
+    /// Invalidate a block, potentially re-orging to a valid ancestor of the
+    /// current tip.
+    InvalidateBlock { block_hash: BlockHash },
+    /// Get total value of the unspent notes, in grains
+    SidechainWealth,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+#[command(arg_required_else_help(true))]
+pub enum MempoolCommand {
+    /// Get all transactions in the mempool
+    List,
+    /// Remove a transaction from the mempool
+    Remove { txid: Txid },
+    /// Verify and broadcast a transaction
+    Submit {
+        #[arg(value_parser = parse_transaction)]
+        transaction: Box<Transaction>,
+    },
+}
+
+#[derive(Clone, Debug, Subcommand)]
+#[command(arg_required_else_help(true))]
+pub enum P2pCommand {
+    /// Connect to a peer
+    ConnectPeer { addr: PeerAddress },
+    /// Delete peer from known_peers DB.
+    /// Connections to the peer are not terminated.
+    ForgetPeer { addr: PeerAddress },
+    /// List peers
+    ListPeers,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+#[command(arg_required_else_help(true))]
+pub enum PegCommand {
     /// Tell scruple miners about a confirmed deposit or proposal output, so
     /// that they sweep it
     AnnounceScrupleOutput {
@@ -40,8 +90,6 @@ pub enum NodeCommand {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Connect to a peer
-    ConnectPeer { addr: PeerAddress },
     /// Get the scruple address to pay in order to deposit to a deposit address
     CreateDepositOutput {
         address: DepositAddress,
@@ -56,62 +104,35 @@ pub enum NodeCommand {
         #[arg(long)]
         refund_key: Option<String>,
     },
-    /// Delete peer from known_peers DB.
-    /// Connections to the peer are not terminated.
-    ForgetPeer { addr: PeerAddress },
-    /// Generate a mnemonic seed phrase
-    GenerateMnemonic,
-    /// Get the network that this chain belongs to
-    GetInfo,
-    /// Get all transactions in the mempool
-    GetMempool,
-    /// Get the hash of scruple's best block
-    GetBestMainchainBlockHash,
-    /// Get the best sidechain block hash
-    GetBestSidechainBlockHash,
-    /// Get the block with specified block hash, if it exists
-    GetBlock {
-        block_hash: BlockHash,
-        verbose: Option<bool>,
-    },
-    /// Get the current block count
-    GetBlockcount,
-    /// Get the block hash at the specified height in the active chain, if it
-    /// exists
-    GetBlockHash { height: u32 },
-    /// Get transaction by txid
-    GetTransaction { txid: Txid },
-    /// Invalidate a block, potentially re-orging to a valid ancestor of the
-    /// current tip.
-    InvalidateBlock { block_hash: BlockHash },
-    /// List peers
-    ListPeers,
     /// Get the bundle of withdrawals that should be proposed to scruple next
     NextWithdrawalBundle,
-    /// Show OpenAPI schema
-    #[command(name = "openapi-schema")]
-    OpenApiSchema,
     /// List withdrawals that scruple did not pay yet, oldest first
     PendingWithdrawals,
-    /// Remove a tx from the mempool
-    RemoveFromMempool { txid: Txid },
-    /// Get total value of the unspent notes, in grains
-    SidechainWealth,
-    /// Verify and broadcast a transaction
-    SubmitTransaction {
-        #[arg(value_parser = parse_transaction)]
-        transaction: Box<Transaction>,
-    },
-    /// Stop the node
-    Stop,
+}
+
+#[derive(Clone, Debug, Subcommand)]
+pub enum RpcCommand {
+    /// Blocks and confirmed transactions
+    #[command(subcommand)]
+    Blockchain(BlockchainCommand),
+    /// Unconfirmed transactions
+    #[command(subcommand)]
+    Mempool(MempoolCommand),
+    /// Connections to other nodes
+    #[command(subcommand)]
+    P2p(P2pCommand),
+    /// Deposits from scruple, and withdrawals to it
+    #[command(subcommand)]
+    Peg(PegCommand),
 }
 
 #[derive(Clone, Debug, Subcommand)]
 #[command(arg_required_else_help(true))]
 pub enum Command {
     #[command(flatten)]
-    Node(NodeCommand),
-    #[command(flatten, next_help_heading = "Wallet")]
+    Rpc(RpcCommand),
+    /// Keys, addresses and payments
+    #[command(subcommand)]
     Wallet(wallet::Command),
 }
 
@@ -140,133 +161,117 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Command,
 }
+
 /// Handle a command, returning CLI output
-pub async fn handle_node_command<RpcClient>(
+pub async fn handle_rpc_command<RpcClient>(
     rpc_client: &RpcClient,
-    command: NodeCommand,
+    command: RpcCommand,
 ) -> anyhow::Result<String>
 where
     RpcClient: ClientT + Sync,
 {
     Ok(match command {
-        NodeCommand::AnnounceScrupleOutput {
-            fake_keys,
-            refund_key,
-        } => {
-            let res = rpc_client
-                .announce_scruple_output(fake_keys, refund_key)
-                .await?;
-            res.to_string()
-        }
-        NodeCommand::ConnectPeer { addr } => {
-            let () = rpc_client.connect_peer(addr).await?;
-            String::default()
-        }
-        NodeCommand::CreateDepositOutput {
-            address,
-            refund_key,
-        } => {
-            let res = rpc_client
-                .create_deposit_output(address, refund_key)
-                .await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::CreateProposalOutput { refund_key } => {
-            let res = rpc_client.create_proposal_output(refund_key).await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::ForgetPeer { addr } => {
-            let () = rpc_client.forget_peer(addr).await?;
-            String::default()
-        }
-        NodeCommand::GenerateMnemonic => bip39::Mnemonic::new(
-            bip39::MnemonicType::Words12,
-            bip39::Language::English,
-        )
-        .to_string(),
-        NodeCommand::GetInfo => {
-            let res = rpc_client.get_info().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::GetMempool => {
-            let res = rpc_client.get_mempool().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::GetBestMainchainBlockHash => {
-            let res = rpc_client.get_best_mainchain_block_hash().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::GetBestSidechainBlockHash => {
-            let res = rpc_client.get_best_sidechain_block_hash().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::GetBlock {
-            block_hash,
-            verbose,
-        } => match verbose {
-            Some(true) => {
-                let block =
-                    rpc_client.get_block(block_hash, Bool::<true>).await?;
-                serde_json::to_string_pretty(&block)?
+        RpcCommand::Blockchain(command) => match command {
+            BlockchainCommand::GetBlock {
+                block_hash,
+                verbose,
+            } => match verbose {
+                Some(true) => {
+                    let block =
+                        rpc_client.get_block(block_hash, Bool::<true>).await?;
+                    serde_json::to_string_pretty(&block)?
+                }
+                Some(false) | None => {
+                    let block =
+                        rpc_client.get_block(block_hash, Bool::<false>).await?;
+                    serde_json::to_string_pretty(&block)?
+                }
+            },
+            BlockchainCommand::GetBlockcount => {
+                let res = rpc_client.getblockcount().await?;
+                res.to_string()
             }
-            Some(false) | None => {
-                let block =
-                    rpc_client.get_block(block_hash, Bool::<false>).await?;
-                serde_json::to_string_pretty(&block)?
+            BlockchainCommand::GetBlockHash { height } => {
+                let res = rpc_client.get_block_hash(height).await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            BlockchainCommand::GetInfo => {
+                let res = rpc_client.get_info().await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            BlockchainCommand::GetTransaction { txid } => {
+                let res = rpc_client.get_transaction(txid).await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            BlockchainCommand::InvalidateBlock { block_hash } => {
+                let () = rpc_client.invalidate_block(block_hash).await?;
+                String::default()
+            }
+            BlockchainCommand::SidechainWealth => {
+                let res = rpc_client.sidechain_wealth().await?;
+                res.to_string()
             }
         },
-        NodeCommand::GetBlockcount => {
-            let res = rpc_client.getblockcount().await?;
-            res.to_string()
-        }
-        NodeCommand::GetBlockHash { height } => {
-            let res = rpc_client.get_block_hash(height).await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::GetTransaction { txid } => {
-            let res = rpc_client.get_transaction(txid).await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::InvalidateBlock { block_hash } => {
-            let () = rpc_client.invalidate_block(block_hash).await?;
-            String::default()
-        }
-        NodeCommand::ListPeers => {
-            let res = rpc_client.list_peers().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::NextWithdrawalBundle => {
-            let res = rpc_client.next_withdrawal_bundle().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::OpenApiSchema => {
-            use utoipa::OpenApi as _;
-            let mut schema =
-                dark_scruple_app_rpc_api::open_api::RpcDoc::openapi();
-            schema.merge(dark_scruple_app_rpc_api::node::PrivateRpcDoc::openapi());
-            schema.merge(dark_scruple_app_rpc_api::node::RpcDoc::openapi());
-            schema.to_pretty_json()?
-        }
-        NodeCommand::PendingWithdrawals => {
-            let res = rpc_client.pending_withdrawals().await?;
-            serde_json::to_string_pretty(&res)?
-        }
-        NodeCommand::RemoveFromMempool { txid } => {
-            let () = rpc_client.remove_from_mempool(txid).await?;
-            String::default()
-        }
-        NodeCommand::SidechainWealth => {
-            let res = rpc_client.sidechain_wealth().await?;
-            res.to_string()
-        }
-        NodeCommand::SubmitTransaction { transaction } => {
-            let res = rpc_client.submit_transaction(*transaction).await?;
-            res.to_string()
-        }
-        NodeCommand::Stop => {
-            let () = rpc_client.stop().await?;
-            String::default()
-        }
+        RpcCommand::Mempool(command) => match command {
+            MempoolCommand::List => {
+                let res = rpc_client.get_mempool().await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            MempoolCommand::Remove { txid } => {
+                let () = rpc_client.remove_from_mempool(txid).await?;
+                String::default()
+            }
+            MempoolCommand::Submit { transaction } => {
+                let res = rpc_client.submit_transaction(*transaction).await?;
+                res.to_string()
+            }
+        },
+        RpcCommand::P2p(command) => match command {
+            P2pCommand::ConnectPeer { addr } => {
+                let () = rpc_client.connect_peer(addr).await?;
+                String::default()
+            }
+            P2pCommand::ForgetPeer { addr } => {
+                let () = rpc_client.forget_peer(addr).await?;
+                String::default()
+            }
+            P2pCommand::ListPeers => {
+                let res = rpc_client.list_peers().await?;
+                serde_json::to_string_pretty(&res)?
+            }
+        },
+        RpcCommand::Peg(command) => match command {
+            PegCommand::AnnounceScrupleOutput {
+                fake_keys,
+                refund_key,
+            } => {
+                let res = rpc_client
+                    .announce_scruple_output(fake_keys, refund_key)
+                    .await?;
+                res.to_string()
+            }
+            PegCommand::CreateDepositOutput {
+                address,
+                refund_key,
+            } => {
+                let res = rpc_client
+                    .create_deposit_output(address, refund_key)
+                    .await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            PegCommand::CreateProposalOutput { refund_key } => {
+                let res = rpc_client.create_proposal_output(refund_key).await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            PegCommand::NextWithdrawalBundle => {
+                let res = rpc_client.next_withdrawal_bundle().await?;
+                serde_json::to_string_pretty(&res)?
+            }
+            PegCommand::PendingWithdrawals => {
+                let res = rpc_client.pending_withdrawals().await?;
+                serde_json::to_string_pretty(&res)?
+            }
+        },
     })
 }
 
@@ -290,7 +295,10 @@ impl Cli {
         const DEFAULT_TIMEOUT: u64 = 60;
 
         let command = match self.command {
-            Command::Node(command) => command,
+            Command::Rpc(command) => command,
+            Command::Wallet(wallet::Command::GenerateMnemonic) => {
+                return Ok(wallet::generate_mnemonic());
+            }
             Command::Wallet(command) => {
                 let wallet_dir = self
                     .wallet_dir
@@ -325,6 +333,6 @@ impl Cli {
             )]));
 
         let client = builder.build(self.rpc_url)?;
-        handle_node_command(&client, command).await
+        handle_rpc_command(&client, command).await
     }
 }

@@ -325,20 +325,7 @@ impl Wallet {
             bip39::Language::English,
         )
         .map_err(Error::ParseMnemonic)?;
-        self.set_mnemonic(&mnemonic)
-    }
-
-    /// Set the seed from the entropy of a mnemonic seed phrase,
-    /// if the seed does not already exist
-    pub fn set_seed_from_entropy(&self, entropy: &[u8]) -> Result<(), Error> {
-        let mnemonic =
-            bip39::Mnemonic::from_entropy(entropy, bip39::Language::English)
-                .map_err(Error::ParseMnemonic)?;
-        self.set_mnemonic(&mnemonic)
-    }
-
-    fn set_mnemonic(&self, mnemonic: &bip39::Mnemonic) -> Result<(), Error> {
-        let seed = bip39::Seed::new(mnemonic, "");
+        let seed = bip39::Seed::new(&mnemonic, "");
         let seed_bytes: [u8; 64] = seed.as_bytes().try_into().unwrap();
         self.set_seed(&seed_bytes)
     }
@@ -380,20 +367,39 @@ impl Wallet {
         Ok(ViewingKeys { fvk, ivks })
     }
 
-    /// Get a new address for shielded payments. Nobody can tell whether two
-    /// addresses belong to the same wallet.
+    /// The address for shielded payments with the specified index, which is
+    /// always the same for a seed. Nobody can tell whether two addresses belong
+    /// to the same wallet.
+    pub fn get_address(&self, index: u32) -> Result<orchard::Address, Error> {
+        let mut rwtxn = self.env.write_txn()?;
+        let address = self.put_address(&mut rwtxn, index)?;
+        rwtxn.commit()?;
+        Ok(address)
+    }
+
+    /// The address that follows the last one
     pub fn get_new_address(&self) -> Result<orchard::Address, Error> {
         let mut rwtxn = self.env.write_txn()?;
-        let next_index = self
-            .addresses
-            .last(&rwtxn)?
-            .map_or(0, |(index, _)| index + 1);
-        let fvk = self.get_full_viewing_key(&rwtxn, MAIN_ACCOUNT)?;
-        let address = orchard::Address(
-            fvk.address_at(next_index, orchard::Scope::External),
-        );
-        self.addresses.put(&mut rwtxn, &next_index, &address)?;
+        let index = match self.addresses.last(&rwtxn)? {
+            Some((last, _)) => {
+                last.checked_add(1).ok_or(Error::TooManyAddresses)?
+            }
+            None => 0,
+        };
+        let address = self.put_address(&mut rwtxn, index)?;
         rwtxn.commit()?;
+        Ok(address)
+    }
+
+    fn put_address(
+        &self,
+        rwtxn: &mut RwTxn,
+        index: u32,
+    ) -> Result<orchard::Address, Error> {
+        let fvk = self.get_full_viewing_key(rwtxn, MAIN_ACCOUNT)?;
+        let address =
+            orchard::Address(fvk.address_at(index, orchard::Scope::External));
+        self.addresses.put(rwtxn, &index, &address)?;
         Ok(address)
     }
 
@@ -411,7 +417,7 @@ impl Wallet {
         }
     }
 
-    /// Addresses that were given out, oldest first
+    /// Addresses that were given out, by index
     pub fn get_addresses(&self) -> Result<Vec<orchard::Address>, Error> {
         let rotxn = self.env.read_txn()?;
         Ok(self

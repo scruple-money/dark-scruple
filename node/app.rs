@@ -51,7 +51,6 @@ pub struct Config {
     /// Pool that mines our blocks
     pub pool: Option<pool::Config>,
     pub net_addr: SocketAddr,
-    pub server_names: HashSet<String>,
 }
 
 /// Stops the pool client on drop
@@ -92,7 +91,6 @@ impl App {
                 bind_addr: config.net_addr,
                 datadir: config.datadir,
                 main_chain: config.main_chain.into(),
-                server_names: config.server_names,
             },
             &runtime,
             fatal_error_tx,

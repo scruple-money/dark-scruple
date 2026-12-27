@@ -17,7 +17,9 @@ pub enum Error {
     IncompatibleVersion(#[from] IncompatibleVersion),
     #[error("io error")]
     Io(#[from] std::io::Error),
-    #[error("wallet does not have a seed (set with `set-seed-from-mnemonic`)")]
+    #[error(
+        "wallet does not have a seed (set with `wallet set-seed-from-mnemonic`)"
+    )]
     NoSeed,
     #[error("not enough funds")]
     NotEnoughFunds,

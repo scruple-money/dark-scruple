@@ -86,7 +86,6 @@ pub fn start(
         main_chain: config.main_chain,
         pool: config.pool,
         net_addr: config.net_addr,
-        server_names: config.server_names,
     };
     App::new(app_config, fatal_error_tx.clone()).inspect(|app| {
         if let Some(addr) = config.wallet_server {

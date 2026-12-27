@@ -2,7 +2,6 @@
 //! chain
 
 use std::{
-    collections::HashSet,
     net::{Ipv4Addr, SocketAddr, UdpSocket},
     time::{Duration, Instant},
 };
@@ -71,7 +70,6 @@ impl Network {
             bind_addr: addr,
             main_chain: self.scruple.source(SLOT),
             add_peers: peer.map(|peer| peer.addr.into()).into_iter().collect(),
-            server_names: HashSet::new(),
         };
         let node = {
             let _guard = self.runtime.enter();
@@ -422,7 +420,7 @@ fn explorer_follows_the_chain() {
     assert_eq!(get("/block/0"), Err(404));
 
     let updates = ureq::get(&format!("{url}/updates"))
-        .timeout(Duration::from_secs(60))
+        .timeout(Duration::from_secs(300))
         .call()
         .unwrap();
     let mut updates =

@@ -5,7 +5,7 @@ use std::sync::{
 
 use clap::Parser;
 use dark_scruple_cli_lib::{
-    Command, handle_node_command,
+    Command, handle_rpc_command,
     wallet::{self, WalletClient},
 };
 use eframe::egui::{
@@ -32,8 +32,8 @@ pub struct ConsoleCommand {
 
 async fn run(client: WalletClient, command: Command) -> anyhow::Result<String> {
     match command {
-        Command::Node(command) => {
-            handle_node_command(&client.node.client, command).await
+        Command::Rpc(command) => {
+            handle_rpc_command(&client.node.client, command).await
         }
         Command::Wallet(command) => {
             tokio::task::spawn_blocking(move || {
