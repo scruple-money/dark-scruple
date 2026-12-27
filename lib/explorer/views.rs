@@ -12,14 +12,32 @@ use crate::{
 const PAGE_LEN: u32 = 20;
 
 const CSS: &str = "
-  body { font-family: sans-serif; max-width: 1000px; margin: 0 auto; padding: 8px 16px; }
-  header { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 16px; }
-  table { border-collapse: collapse; margin: 4px 0 12px; }
-  th, td { border: 1px solid #999; padding: 2px 6px; text-align: left; vertical-align: top; font-size: 13px; }
-  .h { font-family: monospace; font-size: 12px; word-break: break-all; }
+  :root { color-scheme: light dark; --bg: #f6f6f9; --card: #fff; --fg: #22222c; --dim: #6a6a7a; --line: #e2e2ea; --accent: #6440c8; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #131318; --card: #1c1c23; --fg: #dedee6; --dim: #9292a2; --line: #2e2e39; --accent: #b39dff; } }
+  * { box-sizing: border-box; }
+  body { font: 15px/1.5 system-ui, sans-serif; max-width: 1000px; margin: 0 auto; padding: 16px 16px 48px; background: var(--bg); color: var(--fg); }
+  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 16px; margin-bottom: 20px; }
+  h1 { font-size: 22px; margin: 0; }
+  h1 a { color: inherit; }
+  h2, h3 { font-size: 17px; margin: 28px 0 8px; }
+  h2::first-letter, h3::first-letter { text-transform: uppercase; }
+  a { color: var(--accent); text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  form { display: flex; gap: 6px; flex: 0 1 380px; }
+  input, button { font: inherit; font-size: 14px; padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--card); color: inherit; }
+  input { flex: 1; min-width: 0; }
+  button { color: var(--accent); cursor: pointer; }
+  button:hover { border-color: var(--accent); }
+  table { width: 100%; border-collapse: separate; border-spacing: 0; background: var(--card); border: 1px solid var(--line); border-radius: 8px; }
+  th, td { padding: 7px 12px; text-align: left; vertical-align: top; font-size: 14px; font-variant-numeric: tabular-nums; }
+  tr:not(:last-child) > * { border-bottom: 1px solid var(--line); }
+  th { color: var(--dim); font-weight: 500; white-space: nowrap; }
+  th:only-of-type { width: 170px; }
+  .h { font-family: ui-monospace, monospace; font-size: 13px; word-break: break-all; }
   td .short { display: inline-block; max-width: 17ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: bottom; }
   section { overflow-x: auto; }
-  @media (prefers-color-scheme: dark) { body { background: #111; color: #ddd; } a { color: #8bf; } th, td { border-color: #555; } }
+  p { color: var(--dim); }
+  @media (max-width: 600px) { th, td { padding: 6px 8px; } th:only-of-type { width: auto; } }
 ";
 
 fn page(title: &str, content: Html) -> Html {
