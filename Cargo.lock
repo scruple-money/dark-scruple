@@ -1102,41 +1102,41 @@ name = "dark_scruple_app"
 version = "0.27.0"
 dependencies = [
  "anyhow",
- "borsh",
  "clap",
- "const-hex",
  "dark_scruple",
- "dark_scruple_app_cli",
- "dark_scruple_app_rpc_api",
- "dirs",
+ "dark_scruple_cli",
+ "dark_scruple_node",
  "eframe",
  "futures",
- "http",
- "jsonrpsee",
- "mimalloc",
  "parking_lot",
  "poll-promise",
- "rand 0.10.1",
  "scruple",
- "serde",
- "serde_json",
  "shlex",
  "strum",
- "thiserror 2.0.19",
  "tiny-bip39",
  "tokio",
- "tower",
- "tower-http",
  "tracing",
- "tracing-appender",
  "tracing-subscriber",
  "url",
- "utoipa",
- "uuid",
 ]
 
 [[package]]
-name = "dark_scruple_app_cli"
+name = "dark_scruple_app_rpc_api"
+version = "0.27.0"
+dependencies = [
+ "anyhow",
+ "const-hex",
+ "dark_scruple_types",
+ "jsonrpsee",
+ "l2l-openapi",
+ "serde",
+ "serde_json",
+ "typewit",
+ "utoipa",
+]
+
+[[package]]
+name = "dark_scruple_cli"
 version = "0.27.0"
 dependencies = [
  "anyhow",
@@ -1157,18 +1157,36 @@ dependencies = [
 ]
 
 [[package]]
-name = "dark_scruple_app_rpc_api"
+name = "dark_scruple_node"
 version = "0.27.0"
 dependencies = [
  "anyhow",
+ "borsh",
+ "clap",
  "const-hex",
- "dark_scruple_types",
+ "dark_scruple",
+ "dark_scruple_app_rpc_api",
+ "dirs",
+ "futures",
+ "http",
  "jsonrpsee",
- "l2l-openapi",
+ "mimalloc",
+ "parking_lot",
+ "rand 0.10.1",
+ "scruple",
  "serde",
  "serde_json",
- "typewit",
+ "thiserror 2.0.19",
+ "tiny-bip39",
+ "tokio",
+ "tower",
+ "tower-http",
+ "tracing",
+ "tracing-appender",
+ "tracing-subscriber",
+ "url",
  "utoipa",
+ "uuid",
 ]
 
 [[package]]

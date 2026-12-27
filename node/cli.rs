@@ -6,7 +6,7 @@ use std::{
     sync::LazyLock,
 };
 
-use clap::{Arg, Parser};
+use clap::{Arg, CommandFactory as _, FromArgMatches as _, Parser};
 use dark_scruple::{
     mainchain, miner, pool,
     types::{ScrupleAddress, net::DEFAULT_PORT},
@@ -14,13 +14,10 @@ use dark_scruple::{
 
 use scruple::params::NetworkParams;
 
-use crate::util::saturating_pred_level;
-
 #[derive(Clone, Debug)]
 pub struct Config {
     pub add_peers: HashSet<dark_scruple::types::net::PeerAddress>,
     pub datadir: PathBuf,
-    pub headless: bool,
     /// If None, logging to file should be disabled.
     pub log_dir: Option<PathBuf>,
     pub log_level: tracing::Level,
@@ -46,7 +43,6 @@ impl Config {
         let Self {
             add_peers,
             datadir,
-            headless,
             log_dir,
             log_level,
             log_level_file,
@@ -72,7 +68,6 @@ impl Config {
         tracing::info!(
             %add_peers,
             datadir = %datadir.display(),
-            %headless,
             log_dir = log_dir.as_ref().map(|path|
                 tracing::field::display(path.display())
             ),
@@ -181,7 +176,7 @@ impl clap::Args for DatadirArg {
 
 #[derive(Clone, Debug, Parser)]
 #[command(author, version, about, long_about = None)]
-pub(super) struct Cli {
+pub struct Cli {
     /// Additional peers to dial on startup, as `host:port`. May be given
     /// more than once. Peers are remembered after connecting to them once.
     #[arg(long = "add-peer")]
@@ -190,9 +185,6 @@ pub(super) struct Cli {
     /// Wallet data is stored here by default.
     #[command(flatten)]
     datadir: DatadirArg,
-    /// If specified, the gui will not launch.
-    #[arg(long)]
-    headless: bool,
     /// Directory in which to store log files.
     /// Defaults to `<DATADIR>/logs/v<VERSION>`, where `<DATADIR>` is
     /// dark-scruple's data directory, and `<VERSION>` is the
@@ -234,7 +226,6 @@ pub(super) struct Cli {
     /// Have a scruple mining pool merge-mine this chain, and vote for its
     /// withdrawal bundles. This is the base URL of the pool, for example
     /// `http://pool.example:8334`.
-    /// The pool only mines blocks that pay fees or credit deposits.
     #[arg(long, requires = "pool_token")]
     pool: Option<url::Url>,
     /// Token of this chain's drivechain slot, from the operator of the pool
@@ -279,6 +270,12 @@ pub(super) struct Cli {
 }
 
 impl Cli {
+    /// Parse the arguments of the process. Exits if they are not valid.
+    pub fn parse_as(binary_name: &'static str) -> Self {
+        let matches = Self::command().name(binary_name).get_matches();
+        Self::from_arg_matches(&matches).unwrap_or_else(|err| err.exit())
+    }
+
     pub fn get_config(self) -> anyhow::Result<Config> {
         let datadir = self.datadir.0;
         let log_dir = match self.log_dir {
@@ -295,11 +292,6 @@ impl Cli {
                     Some(log_dir)
                 }
             }
-        };
-        let log_level = if self.headless {
-            self.log_level
-        } else {
-            saturating_pred_level(self.log_level)
         };
         let wallet_dir = self.wallet_dir.unwrap_or_else(|| datadir.clone());
         let mainnet = scruple::params::Network::Mainnet;
@@ -321,9 +313,8 @@ impl Cli {
         Ok(Config {
             add_peers: HashSet::from_iter(self.add_peers),
             datadir,
-            headless: self.headless,
             log_dir,
-            log_level,
+            log_level: self.log_level,
             log_level_file: self.log_level_file,
             main_chain,
             mine: self.mine,

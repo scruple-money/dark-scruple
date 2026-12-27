@@ -8,35 +8,20 @@ version.workspace = true
 
 [dependencies]
 anyhow = { workspace = true }
-borsh = { workspace = true }
 clap = { workspace = true, features = ["derive", "env"] }
-const-hex = { workspace = true }
-dirs = { workspace = true }
 futures = { workspace = true }
-http = { workspace = true }
-jsonrpsee = { workspace = true, features = ["server"] }
-mimalloc = { workspace = true, features = ["v3"] }
 parking_lot = { workspace = true }
 poll-promise = { workspace = true, features = ["tokio"] }
-rand = { workspace = true, features = ["thread_rng"] }
 scruple = { workspace = true }
-serde = { workspace = true, features = ["derive"] }
-serde_json = { workspace = true }
 shlex = { workspace = true }
 strum = { workspace = true }
-thiserror = { workspace = true }
 dark_scruple = { path = "../lib", features = ["clap"] }
-dark_scruple_app_cli = { path = "../cli" }
-dark_scruple_app_rpc_api = { path = "../rpc-api" }
+dark_scruple_cli = { path = "../cli" }
+dark_scruple_node = { path = "../node" }
 tiny-bip39 = { workspace = true }
-tower = { workspace = true }
-tower-http = { workspace = true, features = ["cors", "request-id", "trace"] }
 tracing = { workspace = true }
-tracing-appender = { workspace = true }
-tracing-subscriber = { workspace = true, features = ["env-filter", "json"] }
+tracing-subscriber = { workspace = true }
 url = { workspace = true }
-utoipa = { workspace = true }
-uuid = { workspace = true, features = ["v4"] }
 
 [dependencies.eframe]
 workspace = true
@@ -44,7 +29,7 @@ features = ["glow", "wayland", "web_screen_reader", "x11"]
 
 [dependencies.tokio]
 workspace = true
-features = ["macros", "net", "rt-multi-thread", "signal"]
+features = ["rt-multi-thread"]
 
 [lints]
 workspace = true

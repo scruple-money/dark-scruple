@@ -1,5 +1,5 @@
 use clap::Parser;
-use dark_scruple_app_cli_lib::Cli;
+use dark_scruple_cli_lib::Cli;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {

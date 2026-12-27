@@ -19,7 +19,7 @@ RUN rustup toolchain install
 COPY --from=scruple . /scruple
 COPY . .
 
-RUN cargo build --locked --release
+RUN cargo build --locked --release -p dark_scruple_node -p dark_scruple_cli
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -33,15 +33,15 @@ RUN groupadd --system --gid 1000 dark_scruple \
     && mkdir -p /var/lib/dark_scruple \
     && chown -R dark_scruple:dark_scruple /var/lib/dark_scruple
 
-COPY --from=builder /workspace/target/release/dark_scruple_app /bin/dark_scruple_app
-COPY --from=builder /workspace/target/release/dark_scruple_app_cli /bin/dark_scruple_app_cli
+COPY --from=builder /workspace/target/release/dark_scruple /bin/dark_scruple
+COPY --from=builder /workspace/target/release/dark_scruple_cli /bin/dark_scruple_cli
 
 # Verify we placed the binary in the right place,
 # and that it's executable.
-RUN dark_scruple_app --help
+RUN dark_scruple --help
 
 USER dark_scruple
 WORKDIR /var/lib/dark_scruple
 ENV HOME=/var/lib/dark_scruple
 
-ENTRYPOINT ["dark_scruple_app"]
+ENTRYPOINT ["dark_scruple"]

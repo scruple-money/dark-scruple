@@ -1,5 +1,5 @@
 [package]
-name = "dark_scruple_app_cli"
+name = "dark_scruple_cli"
 authors.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -27,9 +27,9 @@ uuid = { workspace = true, features = ["v4"] }
 workspace = true
 
 [lib]
-name = "dark_scruple_app_cli_lib"
+name = "dark_scruple_cli_lib"
 path = "lib.rs"
 
 [[bin]]
-name = "dark_scruple_app_cli"
+name = "dark_scruple_cli"
 path = "main.rs"

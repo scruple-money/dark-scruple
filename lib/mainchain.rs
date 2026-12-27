@@ -315,7 +315,10 @@ impl MainChain {
                 address: DepositAddress(dest),
                 value: Amount::from_grains(value),
             });
-        let payouts = block.payouts.into_iter().map(|output| Payout {
+        // The amount is what left the slot, and the miner's fee comes out of it.
+        // So it settles the withdrawal whatever the fee, or else it would be
+        // paid twice. We never propose, or vote for, bundles with fees.
+        let payouts = block.payouts.into_iter().map(|(output, _fee)| Payout {
             receiver: ScrupleAddress {
                 version: output.addr_version,
                 hash: output.addr_hash,
@@ -378,7 +381,10 @@ mod tests {
             json!({
                 "kind": "paid",
                 "slot": slot,
-                "receivers": [{ "receiver": address, "amount": value }],
+                // The fee is part of the amount, which has to remain whole
+                "receivers": [
+                    { "receiver": address, "amount": value, "fee": 300 },
+                ],
                 "bond": { "receiver": address, "amount": 100_000 },
             })
         };

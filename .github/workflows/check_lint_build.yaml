@@ -140,30 +140,34 @@ jobs:
 
       - name: 'Set environment variables: version number and output filenames'
         run: |
-          DARK_SCRUPLE_APP_VERSION=$(cargo metadata --format-version 1 | \
-            jq -er '.packages | map(select(.name == "dark_scruple_app") | .version) | .[0]')
-          DARK_SCRUPLE_APP_FILENAME="dark-scruple-${DARK_SCRUPLE_APP_VERSION}-${{ matrix.name }}${{ matrix.binary-suffix }}"
-          DARK_SCRUPLE_CLI_FILENAME="dark-scruple-cli-${DARK_SCRUPLE_APP_VERSION}-${{ matrix.name }}${{ matrix.binary-suffix }}"
-          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$DARK_SCRUPLE_APP_VERSION" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $DARK_SCRUPLE_APP_VERSION"
+          DARK_SCRUPLE_VERSION=$(cargo metadata --format-version 1 | \
+            jq -er '.packages | map(select(.name == "dark_scruple_node") | .version) | .[0]')
+          DARK_SCRUPLE_NODE_FILENAME="dark-scruple-${DARK_SCRUPLE_VERSION}-${{ matrix.name }}${{ matrix.binary-suffix }}"
+          DARK_SCRUPLE_APP_FILENAME="dark-scruple-app-${DARK_SCRUPLE_VERSION}-${{ matrix.name }}${{ matrix.binary-suffix }}"
+          DARK_SCRUPLE_CLI_FILENAME="dark-scruple-cli-${DARK_SCRUPLE_VERSION}-${{ matrix.name }}${{ matrix.binary-suffix }}"
+          if [ "$GITHUB_REF_TYPE" = tag ] && [ "$GITHUB_REF_NAME" != "v$DARK_SCRUPLE_VERSION" ]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match Cargo.toml version $DARK_SCRUPLE_VERSION"
             exit 1
           fi
+          echo "DARK_SCRUPLE_NODE_FILENAME=$DARK_SCRUPLE_NODE_FILENAME" >> "$GITHUB_ENV"
           echo "DARK_SCRUPLE_APP_FILENAME=$DARK_SCRUPLE_APP_FILENAME" >> "$GITHUB_ENV"
           echo "DARK_SCRUPLE_CLI_FILENAME=$DARK_SCRUPLE_CLI_FILENAME" >> "$GITHUB_ENV"
 
       - name: 'Set filenames for release binaries'
         run: |
           pushd "target/${{ matrix.name }}/release/"
+          ln -fs "dark_scruple${{ matrix.binary-suffix }}" "${DARK_SCRUPLE_NODE_FILENAME}"
           ln -fs "dark_scruple_app${{ matrix.binary-suffix }}" "${DARK_SCRUPLE_APP_FILENAME}"
-          ln -fs "dark_scruple_app_cli${{ matrix.binary-suffix }}" "${DARK_SCRUPLE_CLI_FILENAME}"
+          ln -fs "dark_scruple_cli${{ matrix.binary-suffix }}" "${DARK_SCRUPLE_CLI_FILENAME}"
           popd
 
       - name: 'Upload Artifacts (dark-scruple)'
         uses: actions/upload-artifact@v7
         with:
-          name: ${{ env.DARK_SCRUPLE_APP_FILENAME }}
+          name: ${{ env.DARK_SCRUPLE_NODE_FILENAME }}
           if-no-files-found: error
           path: |
+            target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_NODE_FILENAME }}
             target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_APP_FILENAME }}
             target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_CLI_FILENAME }}
 
@@ -185,6 +189,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         with:
           files: |
+            target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_NODE_FILENAME }}
             target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_APP_FILENAME }}
             target/${{ matrix.name }}/release/${{ env.DARK_SCRUPLE_CLI_FILENAME }}
           fail_on_unmatched_files: true
